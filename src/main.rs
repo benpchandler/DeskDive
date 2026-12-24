@@ -1228,7 +1228,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         }
         _ => {}
     }
-    if let Some(Command::HudSession(action)) = cli.command.take() {
+    if matches!(cli.command, Some(Command::HudSession(_))) {
+        let Some(Command::HudSession(action)) = cli.command.take() else {
+            unreachable!()
+        };
         let locale = output_locale(&cli);
         match action {
             HudSessionCommand::Status => {
