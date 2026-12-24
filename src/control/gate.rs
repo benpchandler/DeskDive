@@ -377,6 +377,23 @@ fn has_control_key(text: &str) -> bool {
     text.contains(['\r', '\n', '\x08', '\x7f'])
 }
 
+pub(super) fn plain_enter(update: &Update) -> bool {
+    match update {
+        Update::Ready(Action::Key { chord }) => {
+            let keys: Vec<String> = chord
+                .join("+")
+                .to_ascii_lowercase()
+                .split(['+', ' '])
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            keys.len() == 1
+                && matches!(keys[0].as_str(), "enter" | "return" | "kp_enter")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn requires_review(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Key { chord }) => {

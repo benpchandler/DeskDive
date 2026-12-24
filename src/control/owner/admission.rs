@@ -216,6 +216,8 @@ impl SafetyAdmission {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
+        } else if crate::control::pin::is_pinned() && gate::plain_enter(update) {
+            false
         } else {
             gate::requires_review(update)
         };
