@@ -45,8 +45,14 @@ pub enum McpError {
 }
 
 /// All desktop requests go through the owner. Stdout is reserved for JSON-RPC.
-pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
-    serve_standalone(host, BufReader::new(io::stdin()), io::stdout()).await
+/// claim_dir is the runtime directory whose runtime.lock is claimed for the
+/// duration of each desktop/overlay tool call (None disables per-call claiming,
+/// e.g. in DryRun mode).
+pub async fn serve_stdio(
+    host: &LocalHost,
+    claim_dir: Option<std::path::PathBuf>,
+) -> Result<(), McpError> {
+    serve_standalone(host, BufReader::new(io::stdin()), io::stdout(), claim_dir).await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
@@ -95,7 +101,7 @@ pub async fn serve_rw_standalone(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_standalone(&LocalHost::new(control), reader, writer).await
+    serve_standalone(&LocalHost::new(control), reader, writer, None).await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -162,9 +168,104 @@ async fn serve_standalone(
     host: &LocalHost,
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
+    claim_dir: Option<std::path::PathBuf>,
 ) -> Result<(), McpError> {
     let stop = StopWatcher::new(host.control()).await?;
-    serve_loop(host, reader, writer, Some(stop)).await
+    let dispatcher = Dispatcher::new(host).with_call_claim(claim_dir);
+    let result = serve_client(&dispatcher, reader, writer, Some(stop)).await;
+    dispatcher.retire().await;
+    result
+}
+
+/// Total time a desktop/overlay tool call waits for another process to release runtime.lock.
+const CALL_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
+/// Delay between runtime.lock attempts while waiting.
+const CALL_CLAIM_RETRY: std::time::Duration = std::time::Duration::from_millis(75);
+
+/// Tools that observe, act on, or draw over the desktop and therefore need the
+/// process-level desktop claim while they run.
+fn tool_needs_desktop_claim(name: &str) -> bool {
+    matches!(
+        name,
+        "desktop_observe"
+            | "desktop_act"
+            | "overlay_annotate"
+            | "overlay_agent_note"
+            | "overlay_teleprompter"
+    )
+}
+
+type SharedCallClaim = Arc<std::sync::Mutex<Option<control::DesktopClaim>>>;
+
+/// RAII guard for one tool call's share of the process desktop claim. The OS
+/// lock is released when the last overlapping call in this process finishes.
+struct CallClaim {
+    shared: SharedCallClaim,
+    refs: Arc<()>,
+    _guard: Arc<()>,
+}
+
+impl CallClaim {
+    async fn acquire(
+        shared: SharedCallClaim,
+        refs: Arc<()>,
+        serial: Arc<tokio::sync::Mutex<()>>,
+        dir: &std::path::Path,
+        wait: std::time::Duration,
+        retry: std::time::Duration,
+    ) -> Result<Self, control::ClaimError> {
+        let _serial = serial.lock().await;
+        {
+            let held = shared.lock().unwrap();
+            if held.is_some() {
+                // An overlapping call in this process already holds the OS lock.
+                let guard = refs.clone();
+                drop(held);
+                return Ok(Self {
+                    shared,
+                    refs,
+                    _guard: guard,
+                });
+            }
+        }
+        let claim = acquire_call_claim(dir, wait, retry).await?;
+        let mut held = shared.lock().unwrap();
+        *held = Some(claim);
+        let guard = refs.clone();
+        drop(held);
+        Ok(Self {
+            shared,
+            refs,
+            _guard: guard,
+        })
+    }
+}
+
+impl Drop for CallClaim {
+    fn drop(&mut self) {
+        let mut held = self.shared.lock().unwrap();
+        // refs is held by the Dispatcher plus two clones (refs, _guard) per live guard.
+        if Arc::strong_count(&self.refs) <= 3 {
+            *held = None;
+        }
+    }
+}
+
+/// Acquire runtime.lock, retrying briefly while another process holds it.
+async fn acquire_call_claim(
+    dir: &std::path::Path,
+    wait: std::time::Duration,
+    retry: std::time::Duration,
+) -> Result<control::DesktopClaim, control::ClaimError> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match control::DesktopClaim::try_acquire(dir) {
+            Err(control::ClaimError::Busy(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(retry).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 async fn serve_loop(
@@ -277,6 +378,14 @@ fn error(code: i32, message: impl Into<String>) -> Value {
 pub struct Dispatcher<'a> {
     host: &'a dyn Host,
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
+    /// Standalone MCP only: claim runtime.lock for each desktop/overlay tool call.
+    call_claim_dir: Option<std::path::PathBuf>,
+    /// Shared by this process's overlapping tool calls (e.g. a priority Release
+    /// arriving during a Hold) so they never contend on their own lock fd.
+    call_claim: Arc<std::sync::Mutex<Option<control::DesktopClaim>>>,
+    call_claim_refs: Arc<()>,
+    /// Serializes first-time OS lock acquisition between this process's calls.
+    call_claim_serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -295,7 +404,16 @@ impl<'a> Dispatcher<'a> {
         Self {
             host,
             session: Mutex::default(),
+            call_claim_dir: None,
+            call_claim: Arc::default(),
+            call_claim_refs: Arc::new(()),
+            call_claim_serial: Arc::default(),
         }
+    }
+
+    fn with_call_claim(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.call_claim_dir = dir;
+        self
     }
 
     async fn read(
@@ -841,6 +959,35 @@ impl Dispatcher<'_> {
             .unwrap_or_else(|| json!({}));
         if !args.is_object() {
             return Err(error(-32602, "Expected an arguments object"));
+        }
+        let _claim = match &self.call_claim_dir {
+            Some(dir) if tool_needs_desktop_claim(name) => {
+                match CallClaim::acquire(
+                    self.call_claim.clone(),
+                    self.call_claim_refs.clone(),
+                    self.call_claim_serial.clone(),
+                    dir,
+                    CALL_CLAIM_WAIT,
+                    CALL_CLAIM_RETRY,
+                )
+                .await
+                {
+                    Ok(claim) => Some(claim),
+                    Err(control::ClaimError::Busy(path)) => {
+                        return Err(json!({
+                            "code": -32002,
+                            "message": "Desktop busy: another DeskDive process is using the desktop. Retry this tool call shortly.",
+                            "data": {"state": "busy", "lock": path}
+                        }));
+                    }
+                    Err(err) => return Err(error(-32000, err.to_string())),
+                }
+            }
+            _ => None,
+        };
+        if _claim.is_some() || (self.call_claim_dir.is_none() && tool_needs_desktop_claim(name)) {
+            // Show the Control HUD once a real desktop/overlay call arrives (no-op when headless).
+            crate::overlay::ensure_live_hud_visible();
         }
         match name {
             "session_status" if args.get("get_result").is_some() => {
@@ -1806,5 +1953,99 @@ mod tests {
             matches!(args.update, Some(Update::SemanticAction { target, .. }) if target == "Notes")
         );
         assert!(params::<Act>(json!({"update":update, "confirm":true})).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_call_claim_retries_until_holder_releases_then_reports_busy() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "deskdive-mcp-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Free lock: acquired immediately, released when the call guard drops.
+        let claim = acquire_call_claim(&dir, Duration::ZERO, Duration::from_millis(1))
+            .await
+            .expect("free lock");
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(claim);
+
+        // Held by another owner for the whole wait: bounded retries then Busy.
+        let holder = control::DesktopClaim::try_acquire(&dir).expect("holder");
+        let busy = acquire_call_claim(&dir, Duration::ZERO, Duration::from_millis(1)).await;
+        assert!(matches!(busy, Err(control::ClaimError::Busy(_))));
+
+        // Held briefly: the waiter retries and succeeds once the holder drops.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        let waited = acquire_call_claim(&dir, Duration::from_secs(5), Duration::from_millis(20))
+            .await
+            .expect("acquires after holder releases");
+        release.join().unwrap();
+        drop(waited);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for tool in [
+            "desktop_observe",
+            "desktop_act",
+            "overlay_annotate",
+            "overlay_agent_note",
+            "overlay_teleprompter",
+        ] {
+            assert!(tool_needs_desktop_claim(tool));
+        }
+        for tool in ["session_status", "session_stop", "session_resume"] {
+            assert!(!tool_needs_desktop_claim(tool));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_overlapping_calls_share_claim_until_last_finishes() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "deskdive-mcp-shared-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared: SharedCallClaim = Arc::default();
+        let refs = Arc::new(());
+        let serial: Arc<tokio::sync::Mutex<()>> = Arc::default();
+        let zero = Duration::ZERO;
+        let ms = Duration::from_millis(1);
+        let hold = CallClaim::acquire(shared.clone(), refs.clone(), serial.clone(), &dir, zero, ms)
+            .await
+            .expect("hold acquires");
+        // A priority Release during the Hold joins the same claim instead of seeing Busy.
+        let release =
+            CallClaim::acquire(shared.clone(), refs.clone(), serial.clone(), &dir, zero, ms)
+                .await
+                .expect("overlapping call shares claim");
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(hold);
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(release);
+        let free = control::DesktopClaim::try_acquire(&dir).expect("released after last call");
+        drop(free);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -53,3 +53,40 @@ impl DesktopClaim {
         &self.path
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_runtime_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "deskdive-claim-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn desktop_claim_callers_take_turns_cleanly() {
+        let dir = temp_runtime_dir("turns");
+        let first = DesktopClaim::try_acquire(&dir).expect("first acquires idle lock");
+        assert!(matches!(
+            DesktopClaim::try_acquire(&dir),
+            Err(ClaimError::Busy(_))
+        ));
+        drop(first);
+        let second = DesktopClaim::try_acquire(&dir).expect("second acquires right after drop");
+        assert!(matches!(
+            DesktopClaim::try_acquire(&dir),
+            Err(ClaimError::Busy(_))
+        ));
+        drop(second);
+        assert!(DesktopClaim::try_acquire(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

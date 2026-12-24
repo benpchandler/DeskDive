@@ -247,6 +247,8 @@ struct DesktopRuntime {
     desktop: Arc<dyn DesktopBackend>,
     models: ModelBundle,
     server: Option<DaemonServer>,
+    /// Standalone MCP: runtime dir claimed per desktop/overlay tool call.
+    mcp_claim_dir: Option<PathBuf>,
 }
 
 /// Acquire exclusive input ownership before constructing any acting Owner.
@@ -262,7 +264,21 @@ async fn launch(
     let external = app.surface.source == deskdive::config::SurfaceSource::External;
     let resident = matches!(command, Command::Daemon(DaemonCommand::Run));
     let local = !attached && !matches!(command, Command::Bench { gui: false, .. });
-    let claim = if local { desktop_claim(&app)? } else { None };
+    // Standalone deskdive mcp servers (e.g. spawned idly by Claude Desktop) must not
+    // squat on runtime.lock: they claim the desktop only while a tool call runs.
+    let mcp_boot = matches!(command, Command::Mcp { .. });
+    let claim = if local && !mcp_boot {
+        desktop_claim(&app)?
+    } else {
+        None
+    };
+    let mcp_claim_dir = if local && mcp_boot && app.control.execution_mode < ExecutionMode::DryRun {
+        let dir = run_dir()?;
+        fs_ensure_private_dir(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
     let root = default_config_dir().ok_or("Home directory unavailable")?;
     let store = EnvFileStore::new(root.join("env"));
     let mcp = matches!(command, Command::Mcp { .. });
@@ -275,7 +291,7 @@ async fn launch(
     }
     let desktop: Arc<dyn DesktopBackend> = if external {
         let mut settings = app.surface.external.clone().ok_or("adapter_unavailable")?;
-        settings.allow_control &= local && claim.is_some();
+        settings.allow_control &= local && (claim.is_some() || mcp_claim_dir.is_some());
         let dir = run_dir()?;
         fs_ensure_private_dir(&dir)?;
         let target = std::fs::File::options()
@@ -308,6 +324,7 @@ async fn launch(
             desktop,
             models,
             server: None,
+            mcp_claim_dir: None,
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
@@ -423,6 +440,7 @@ async fn launch(
         desktop,
         models,
         server: Some(server),
+        mcp_claim_dir,
     })
 }
 
@@ -1336,6 +1354,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         server,
         models,
         desktop,
+        mcp_claim_dir,
     } = launch(
         &command,
         app,
@@ -1380,12 +1399,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     print_result_localized(&serde_json::json!({"path":output}), false, hud_locale)?;
                 }
             }
-            Command::Mcp { headless, .. } => {
-                if !headless {
-                    deskdive::overlay::ensure_live_hud_visible();
-                }
+            Command::Mcp { .. } => {
+                // The Control HUD appears on the first desktop/overlay tool call, not at idle boot.
                 tracing::info!(target: "deskdive::cli", "MCP ready on standard I/O");
-                mcp::serve_stdio(host.unwrap()).await?;
+                mcp::serve_stdio(host.unwrap(), mcp_claim_dir).await?;
             }
             _ => unreachable!(),
         }
