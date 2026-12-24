@@ -238,6 +238,245 @@ pub fn clamped_callout_rect(
     }
 }
 
+/// Which side of its anchor a Synchronized Agent Note card was placed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentNoteSide {
+    Right,
+    Left,
+    Below,
+    Above,
+    /// No anchor: default floating position.
+    Floating,
+}
+
+/// Gap between an anchor and its Agent Note card, in points.
+pub const AGENT_NOTE_GAP_PT: f32 = 24.0;
+/// Minimum clearance above/below an anchor so the card clears the target micro-tag.
+pub const AGENT_NOTE_VERTICAL_CLEARANCE_PT: f32 = 44.0;
+
+/// True when two rectangles share any area.
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let (ar, ab) = (
+        i64::from(a.x) + i64::from(a.width),
+        i64::from(a.y) + i64::from(a.height),
+    );
+    let (br, bb) = (
+        i64::from(b.x) + i64::from(b.width),
+        i64::from(b.y) + i64::from(b.height),
+    );
+    i64::from(a.x) < br && i64::from(b.x) < ar && i64::from(a.y) < bb && i64::from(b.y) < ab
+}
+
+/// Place a Synchronized Agent Note card beside its anchor without covering the
+/// anchor or the target micro-tag under it (deskdive-live-notes-teleprompter.png):
+/// 1. to the RIGHT of the anchor, top-aligned;
+/// 2. otherwise to the LEFT of the anchor, top-aligned;
+/// 3. otherwise BELOW the anchor with >= 44pt clearance, or ABOVE it when near the bottom.
+///
+/// `avoid` lists other on-screen marks (e.g. annotation label pills) the card should not cover.
+/// All coordinates are workspace-local physical pixels.
+pub fn agent_note_rect(
+    anchor: Option<Rect>,
+    workspace: Rect,
+    card_width: u32,
+    card_height: u32,
+    scale: f32,
+    avoid: &[Rect],
+) -> (Rect, AgentNoteSide) {
+    let Some(target) = anchor else {
+        let card = clamped_callout_rect(None, workspace, card_width, card_height, scale);
+        return (card, AgentNoteSide::Floating);
+    };
+    let s = scale.max(1.0);
+    let margin = (16.0 * s).round() as i32;
+    let gap = (AGENT_NOTE_GAP_PT * s).round() as i32;
+    let clearance = (AGENT_NOTE_VERTICAL_CLEARANCE_PT * s).round() as i32;
+    let w = card_width.min(workspace.width);
+    let h = card_height.min(workspace.height);
+    let ws_right = workspace.x + workspace.width as i32;
+    let ws_bottom = workspace.y + workspace.height as i32;
+    let min_x = (workspace.x + margin).min(ws_right - w as i32);
+    let max_x = (ws_right - w as i32 - margin).max(min_x);
+    let min_y = (workspace.y + margin).min(ws_bottom - h as i32);
+    let max_y = (ws_bottom - h as i32 - margin).max(min_y);
+
+    let t_right = target.x + target.width as i32;
+    let t_bottom = target.y + target.height as i32;
+    let micro_tag = crate::overlay::hud_control::micro_tag_rect(
+        target,
+        workspace,
+        (140.0 * s).round() as u32,
+        (24.0 * s).round() as u32,
+        scale,
+    );
+    let hard: Vec<Rect> = vec![target, micro_tag];
+    let clear_hard = |r: &Rect| !hard.iter().any(|o| rects_overlap(*r, *o));
+    let clear_all = |r: &Rect| clear_hard(r) && !avoid.iter().any(|o| rects_overlap(*r, *o));
+    let rect = |x: i32, y: i32| Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    let nudge = (gap / 2).max(1);
+
+    // Side candidates: top-aligned with the anchor, nudged vertically past a label pill if needed.
+    let side_ys = |x: i32| -> Vec<i32> {
+        let mut ys = vec![target.y.clamp(min_y, max_y)];
+        for o in avoid {
+            if o.x < x + w as i32 && x < o.x + o.width as i32 {
+                ys.push((o.y - nudge - h as i32).clamp(min_y, max_y));
+                ys.push((o.y + o.height as i32 + nudge).clamp(min_y, max_y));
+            }
+        }
+        ys
+    };
+
+    let right_x = t_right + gap;
+    if right_x <= max_x {
+        for y in side_ys(right_x) {
+            let c = rect(right_x, y);
+            if clear_all(&c) {
+                return (c, AgentNoteSide::Right);
+            }
+        }
+    }
+    let left_x = target.x - gap - w as i32;
+    if left_x >= min_x {
+        for y in side_ys(left_x) {
+            let c = rect(left_x, y);
+            if clear_all(&c) {
+                return (c, AgentNoteSide::Left);
+            }
+        }
+    }
+    let x = target.x.clamp(min_x, max_x);
+    let below_y = t_bottom + clearance;
+    let above_y = target.y - clearance - h as i32;
+    let near_bottom = below_y + h as i32 > max_y + margin;
+    let order = if near_bottom {
+        [
+            (above_y, AgentNoteSide::Above),
+            (below_y, AgentNoteSide::Below),
+        ]
+    } else {
+        [
+            (below_y, AgentNoteSide::Below),
+            (above_y, AgentNoteSide::Above),
+        ]
+    };
+    for pass_all in [true, false] {
+        for (y, side) in order {
+            let fits = match side {
+                AgentNoteSide::Below => y + h as i32 <= ws_bottom,
+                _ => y >= workspace.y,
+            };
+            if !fits {
+                continue;
+            }
+            let mut ys = vec![y];
+            for o in avoid {
+                ys.push(match side {
+                    AgentNoteSide::Below => o.y + o.height as i32 + nudge,
+                    _ => o.y - nudge - h as i32,
+                });
+            }
+            for yy in ys {
+                if yy < workspace.y || yy + h as i32 > ws_bottom {
+                    continue;
+                }
+                let c = rect(x, yy);
+                if clear_hard(&c) && (!pass_all || !avoid.iter().any(|o| rects_overlap(c, *o))) {
+                    return (c, side);
+                }
+            }
+        }
+        // Sides that were blocked only by a label pill are still better than covering the anchor.
+        if pass_all {
+            if right_x <= max_x {
+                let c = rect(right_x, target.y.clamp(min_y, max_y));
+                if clear_hard(&c) {
+                    return (c, AgentNoteSide::Right);
+                }
+            }
+            if left_x >= min_x {
+                let c = rect(left_x, target.y.clamp(min_y, max_y));
+                if clear_hard(&c) {
+                    return (c, AgentNoteSide::Left);
+                }
+            }
+        }
+    }
+    // Last resort (workspace too small for any clean slot): least total overlap.
+    let obstacles: Vec<Rect> = hard.iter().chain(avoid.iter()).copied().collect();
+    let candidates = [
+        (
+            rect(right_x.min(max_x), target.y.clamp(min_y, max_y)),
+            AgentNoteSide::Right,
+        ),
+        (
+            rect(left_x.max(min_x), target.y.clamp(min_y, max_y)),
+            AgentNoteSide::Left,
+        ),
+        (rect(x, below_y.clamp(min_y, max_y)), AgentNoteSide::Below),
+        (rect(x, above_y.clamp(min_y, max_y)), AgentNoteSide::Above),
+    ];
+    let mut best = candidates[2];
+    let mut best_cost = i64::MAX;
+    for (c, side) in candidates {
+        let cost: i64 = obstacles
+            .iter()
+            .map(|o| {
+                let ix = (c.x + c.width as i32).min(o.x + o.width as i32) - c.x.max(o.x);
+                let iy = (c.y + c.height as i32).min(o.y + o.height as i32) - c.y.max(o.y);
+                i64::from(ix.max(0)) * i64::from(iy.max(0))
+            })
+            .sum();
+        if cost < best_cost {
+            best_cost = cost;
+            best = (c, side);
+        }
+    }
+    best
+}
+
+/// Orthogonal leader line from the nearest edge of `anchor` to the nearest edge
+/// of `card`, as a polyline that stays in the gap between them. Empty when the
+/// card floats unanchored or the geometry leaves no gap.
+pub fn agent_note_leader(anchor: Rect, card: Rect, side: AgentNoteSide) -> Vec<(f32, f32)> {
+    let a_l = anchor.x as f32;
+    let a_r = (anchor.x + anchor.width as i32) as f32;
+    let a_t = anchor.y as f32;
+    let a_b = (anchor.y + anchor.height as i32) as f32;
+    let c_l = card.x as f32;
+    let c_r = (card.x + card.width as i32) as f32;
+    let c_t = card.y as f32;
+    let c_b = (card.y + card.height as i32) as f32;
+    let a_cy = (a_t + a_b) * 0.5;
+    let c_cy = (c_t + c_b) * 0.5;
+    let a_cx = (a_l + a_r) * 0.5;
+    let c_cx = (c_l + c_r) * 0.5;
+    match side {
+        AgentNoteSide::Right if c_l >= a_r => {
+            let mid = (a_r + c_l) * 0.5;
+            vec![(a_r, a_cy), (mid, a_cy), (mid, c_cy), (c_l, c_cy)]
+        }
+        AgentNoteSide::Left if c_r <= a_l => {
+            let mid = (c_r + a_l) * 0.5;
+            vec![(a_l, a_cy), (mid, a_cy), (mid, c_cy), (c_r, c_cy)]
+        }
+        AgentNoteSide::Below if c_t >= a_b => {
+            let mid = (a_b + c_t) * 0.5;
+            vec![(a_cx, a_b), (a_cx, mid), (c_cx, mid), (c_cx, c_t)]
+        }
+        AgentNoteSide::Above if c_b <= a_t => {
+            let mid = (c_b + a_t) * 0.5;
+            vec![(a_cx, a_t), (a_cx, mid), (c_cx, mid), (c_cx, c_b)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Synchronized Agent On-Screen Note (deskdive-live-notes-teleprompter.png).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNote {
@@ -597,6 +836,132 @@ mod tests {
         // Dismiss clears active note
         assert!(store.dismiss().is_some());
         assert!(store.active().is_none());
+    }
+
+    #[test]
+    fn agent_note_never_overlaps_anchor_micro_tag_or_labels() {
+        let tag_for = |a: Rect, ws: Rect, scale: f32| {
+            crate::overlay::hud_control::micro_tag_rect(
+                a,
+                ws,
+                (140.0 * scale.max(1.0)).round() as u32,
+                (24.0 * scale.max(1.0)).round() as u32,
+                scale,
+            )
+        };
+        for scale in [1.0_f32, 2.0_f32] {
+            let ws = Rect {
+                x: 0,
+                y: 0,
+                width: (1440.0 * scale) as u32,
+                height: (900.0 * scale) as u32,
+            };
+            let (cw, ch) = ((310.0 * scale) as u32, (92.0 * scale) as u32);
+            let px = |v: f32| (v * scale) as i32;
+            let cases = [
+                // right-side placement
+                (
+                    Rect {
+                        x: px(500.0),
+                        y: px(320.0),
+                        width: px(430.0) as u32,
+                        height: px(180.0) as u32,
+                    },
+                    AgentNoteSide::Right,
+                ),
+                // left-edge flip: anchor hugs the right edge
+                (
+                    Rect {
+                        x: px(1180.0),
+                        y: px(300.0),
+                        width: px(240.0) as u32,
+                        height: px(160.0) as u32,
+                    },
+                    AgentNoteSide::Left,
+                ),
+            ];
+            for (anchor, expected) in cases {
+                let (card, side) = agent_note_rect(Some(anchor), ws, cw, ch, scale, &[]);
+                assert_eq!(side, expected, "scale {scale} anchor {anchor:?}");
+                assert!(!rects_overlap(card, anchor));
+                assert!(!rects_overlap(card, tag_for(anchor, ws, scale)));
+                assert!(card.x >= ws.x && card.y >= ws.y);
+                assert!(card.x + card.width as i32 <= ws.x + ws.width as i32);
+                assert!(card.y + card.height as i32 <= ws.y + ws.height as i32);
+                let leader = agent_note_leader(anchor, card, side);
+                assert_eq!(leader.len(), 4);
+                if side == AgentNoteSide::Right {
+                    assert_eq!(
+                        card.x,
+                        anchor.x + anchor.width as i32 + (24.0 * scale).round() as i32
+                    );
+                    assert_eq!(leader[0].0, (anchor.x + anchor.width as i32) as f32);
+                    assert_eq!(leader[3].0, card.x as f32);
+                } else {
+                    assert_eq!(
+                        card.x + card.width as i32,
+                        anchor.x - (24.0 * scale).round() as i32
+                    );
+                    assert_eq!(leader[0].0, anchor.x as f32);
+                    assert_eq!(leader[3].0, (card.x + card.width as i32) as f32);
+                }
+            }
+
+            // Narrow workspace: neither side fits, so fall back below with >= 44pt clearance.
+            let narrow = Rect {
+                x: 0,
+                y: 0,
+                width: (700.0 * scale) as u32,
+                height: (900.0 * scale) as u32,
+            };
+            let anchor = Rect {
+                x: px(60.0),
+                y: px(200.0),
+                width: px(580.0) as u32,
+                height: px(150.0) as u32,
+            };
+            let (card, side) = agent_note_rect(Some(anchor), narrow, cw, ch, scale, &[]);
+            assert_eq!(side, AgentNoteSide::Below);
+            assert!(card.y >= anchor.y + anchor.height as i32 + (44.0 * scale).round() as i32);
+            assert!(!rects_overlap(card, anchor));
+            assert!(!rects_overlap(card, tag_for(anchor, narrow, scale)));
+
+            // A label pill sitting just below the anchor (the live test-drive case)
+            // must not be covered by the note card.
+            let anchor = Rect {
+                x: px(500.0),
+                y: px(320.0),
+                width: px(430.0) as u32,
+                height: px(180.0) as u32,
+            };
+            let label = Rect {
+                x: px(500.0),
+                y: px(513.0),
+                width: px(170.0) as u32,
+                height: px(32.0) as u32,
+            };
+            let (card, _) = agent_note_rect(Some(anchor), ws, cw, ch, scale, &[label]);
+            assert!(!rects_overlap(card, label));
+            assert!(!rects_overlap(card, anchor));
+        }
+
+        // Narrow workspace near the bottom edge flips above with clearance.
+        let narrow = Rect {
+            x: 0,
+            y: 0,
+            width: 700,
+            height: 900,
+        };
+        let anchor = Rect {
+            x: 60,
+            y: 700,
+            width: 580,
+            height: 150,
+        };
+        let (card, side) = agent_note_rect(Some(anchor), narrow, 310, 92, 1.0, &[]);
+        assert_eq!(side, AgentNoteSide::Above);
+        assert!(card.y + card.height as i32 <= anchor.y - 44);
+        assert!(!rects_overlap(card, anchor));
     }
 
     #[test]

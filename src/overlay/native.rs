@@ -1501,8 +1501,17 @@ impl<S: Surfaces> Hud<S> {
                 .or(self.live_agent_note.as_ref())
                 .cloned();
             if let Some(note) = &effective_note {
-                self.renderer
-                    .render_agent_note(&mut pixels, note, workspace, layout.scale);
+                // Keep the note card clear of annotation label pills already on the canvas.
+                let label_rects =
+                    self.renderer
+                        .annotation_label_rects(&scene, workspace, layout.scale);
+                self.renderer.render_agent_note(
+                    &mut pixels,
+                    note,
+                    workspace,
+                    layout.scale,
+                    &label_rects,
+                );
             }
             // Split only the model's static marks, before any trusted or transient paint.
             let (base, passive) = if share {

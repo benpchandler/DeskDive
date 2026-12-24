@@ -811,6 +811,29 @@ impl Renderer {
                 (i64::from(y) - i64::from(workspace.y)) as f32 + 0.5,
             ))
         };
+
+        // Annotation boxes (physical desktop pixels) that a label pill can attach to.
+        let boxes: Vec<Rect> = scene
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                OverlayShape::Box { bounds } => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        let mut tagged_boxes: Vec<Rect> = Vec::new();
+        // A label anchored on or just under an annotation box becomes that box's
+        // single emerald micro-tag (5px below the box) instead of a legacy dark
+        // pill that can land on top of the box, its click micro-tag, or a note.
+        let attached_box = |anchor: (i32, i32)| -> Option<Rect> {
+            boxes.iter().copied().find(|b| {
+                let slack = (48.0 * scale).round() as i32;
+                anchor.0 >= b.x
+                    && anchor.0 <= b.x + b.width as i32
+                    && anchor.1 >= b.y
+                    && anchor.1 <= b.y + b.height as i32 + slack
+            })
+        };
         for shape in &scene.shapes {
             let path = match shape {
                 OverlayShape::Circle { center, radius_px } => {
@@ -846,6 +869,46 @@ impl Renderer {
                         .map_err(|e| OverlayError::Backend(e.to_string()))?;
                     // Never clamp a departed display's label onto a different one.
                     if !workspace.contains(anchor.0, anchor.1) {
+                        continue;
+                    }
+                    if let Some(target_box) = attached_box(anchor) {
+                        if tagged_boxes.contains(&target_box) {
+                            // One micro-tag per box: never stack a second label.
+                            continue;
+                        }
+                        tagged_boxes.push(target_box);
+                        let local_box = Rect {
+                            x: target_box.x.saturating_sub(workspace.x),
+                            y: target_box.y.saturating_sub(workspace.y),
+                            ..target_box
+                        };
+                        let local_workspace = Rect {
+                            x: 0,
+                            y: 0,
+                            width: workspace.width,
+                            height: workspace.height,
+                        };
+                        let tag_text = text.as_str();
+                        let (tw, th) = label_size(
+                            &mut self.fonts,
+                            tag_text,
+                            scale * 0.85,
+                            local_workspace,
+                            true,
+                        );
+                        let tag_rect =
+                            hud_control::micro_tag_rect(local_box, local_workspace, tw, th, scale);
+                        if let Some(tag_path) = rounded(tag_rect, 6.0 * scale) {
+                            fill(&mut canvas, &tag_path, EMERALD);
+                            self.text(
+                                &mut canvas,
+                                tag_rect,
+                                tag_text,
+                                PURE_WHITE,
+                                (11.0 * scale, Weight::SEMIBOLD, Align::Center),
+                                false,
+                            );
+                        }
                         continue;
                     }
                     let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
@@ -1644,14 +1707,66 @@ impl Renderer {
         }
     }
 
+    /// Lay out a Synchronized Agent Note body with word wrapping at 12.5pt.
+    fn agent_note_body_buffer(&mut self, text: &str, width: u32, scale: f32) -> Buffer {
+        let mut buffer =
+            Buffer::new_empty(Metrics::new(12.5 * scale, (18.0 * scale).round().max(1.0)));
+        buffer.set_size(Some(width.max(1) as f32), None);
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        buffer.set_text(
+            text,
+            &Attrs::new().weight(Weight::NORMAL),
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+    }
+
+    /// Workspace-local rectangles of the annotation label pills in `scene`,
+    /// matching the geometry used by `annotations`.
+    pub(crate) fn annotation_label_rects(
+        &mut self,
+        scene: &Scene,
+        workspace: Rect,
+        fallback_scale: f32,
+    ) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for shape in &scene.shapes {
+            let OverlayShape::Label { at, text } = shape else {
+                continue;
+            };
+            let Ok(anchor) = at.to_pixel(scene.bounds) else {
+                continue;
+            };
+            if !workspace.contains(anchor.0, anchor.1) {
+                continue;
+            }
+            let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
+            let scale = self.scale_at(anchor, fallback_scale);
+            let area = self.area(workspace, anchor);
+            let (width, height) = label_size(&mut self.fonts, text, scale, area, false);
+            out.push(Rect {
+                x: x.clamp(area.x, area.x + (area.width - width) as i32),
+                y: y.clamp(area.y, area.y + (area.height - height) as i32),
+                width,
+                height,
+            });
+        }
+        out
+    }
+
     /// Render a Phase 2 Synchronized Agent On-Screen Note card with optional
-    /// orthogonal emerald leader line and viewport clamping.
+    /// orthogonal emerald leader line and viewport clamping. The card is placed
+    /// beside its anchor (right, else left, else below/above) so it never covers
+    /// the anchor, its micro-tag, or annotation label pills in `avoid`.
     pub(crate) fn render_agent_note(
         &mut self,
         pixels: &mut Pixmap,
         note: &phase2::AgentNote,
         workspace: Rect,
         scale: f32,
+        avoid: &[Rect],
     ) {
         let local_ws = Rect {
             x: 0,
@@ -1666,24 +1781,24 @@ impl Renderer {
             height: a.height,
         });
         let card_w = (310.0 * scale).round() as u32;
-        let card_h = (92.0 * scale).round() as u32;
-        let card = phase2::clamped_callout_rect(local_anchor, local_ws, card_w, card_h, scale);
+        let inset_x = (14.0 * scale).round() as u32 + (12.0 * scale).round() as u32;
+        let body_w = card_w.saturating_sub(inset_x).max(1);
+        let mut body_buffer = self.agent_note_body_buffer(&note.body, body_w, scale);
+        let body_h = body_buffer
+            .layout_runs()
+            .last()
+            .map_or(0, |r| (r.line_top + r.line_height).ceil() as u32);
+        // Top pad 10 + header 18 + gap 4 + body + bottom pad 12.
+        let card_h = ((44.0 * scale).round() as u32 + body_h).max((64.0 * scale).round() as u32);
+        let (card, side) =
+            phase2::agent_note_rect(local_anchor, local_ws, card_w, card_h, scale, avoid);
 
         if let Some(anchor) = local_anchor {
-            let start = (
-                (anchor.x + anchor.width as i32) as f32,
-                anchor.y as f32 + anchor.height as f32 * 0.5,
-            );
-            let elbow = (card.x as f32 - 10.0 * scale, start.1);
-            let end = (card.x as f32, card.y as f32 + card.height as f32 * 0.5);
-            if let Some(seg1) = line_path(start, elbow) {
-                stroke(pixels, &seg1, alpha(EMERALD, 0.7), 1.2 * scale);
-            }
-            if let Some(seg2) = line_path(elbow, (elbow.0, end.1)) {
-                stroke(pixels, &seg2, alpha(EMERALD, 0.7), 1.2 * scale);
-            }
-            if let Some(seg3) = line_path((elbow.0, end.1), end) {
-                stroke(pixels, &seg3, alpha(EMERALD, 0.7), 1.2 * scale);
+            let points = phase2::agent_note_leader(anchor, card, side);
+            for pair in points.windows(2) {
+                if let Some(seg) = line_path(pair[0], pair[1]) {
+                    stroke(pixels, &seg, alpha(EMERALD, 0.7), 1.2 * scale);
+                }
             }
         }
 
@@ -1722,15 +1837,17 @@ impl Renderer {
             x: header.x,
             y: header.y + header.height as i32 + (4.0 * scale).round() as i32,
             width: header.width,
-            height: card.height.saturating_sub((40.0 * scale).round() as u32),
+            height: card
+                .height
+                .saturating_sub((32.0 * scale).round() as u32)
+                .saturating_sub(header.height),
         };
-        self.text(
+        draw_buffer(
+            (&mut self.fonts, &mut self.cache),
             pixels,
             body,
-            &note.body,
             NOTE_INK,
-            (12.5 * scale, Weight::NORMAL, Align::Left),
-            false,
+            &mut body_buffer,
         );
     }
 }
