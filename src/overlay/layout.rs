@@ -212,6 +212,14 @@ pub struct PillLayout {
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
+    /// State 02 / 04 / 05: immediately pauses automation and hands control to user.
+    pub take_control: Option<Rect>,
+    /// State 02 / 05: Phase 2 hook for Pause & Annotate.
+    pub pause_annotate: Option<Rect>,
+    /// State 02 / 05: toggles the Expanded Drawer + Task Queue.
+    pub drawer_toggle: Option<Rect>,
+    /// State 01 / 05: monochrome mic toggle (Phase 2 voice hook).
+    pub mic_toggle: Option<Rect>,
     pub(super) card: Option<CardLayout>,
     pub(super) permission: Option<(u64, AgentPermissionRequest)>,
     pub(super) status: Rect,
@@ -366,6 +374,10 @@ impl PillLayout {
             resume: None,
             confirm: None,
             cancel: None,
+            take_control: None,
+            pause_annotate: None,
+            drawer_toggle: None,
+            mic_toggle: None,
             card: None,
             permission: None,
             locale: options.locale,
@@ -824,6 +836,18 @@ impl PillLayout {
         let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
         if hit(self.stop) {
             return Some(StopClicked);
+        }
+        if hit(self.take_control) {
+            return Some(TakeControlClicked);
+        }
+        if hit(self.pause_annotate) {
+            return Some(PauseAndAnnotateClicked);
+        }
+        if hit(self.drawer_toggle) {
+            return Some(ToggleDrawerClicked);
+        }
+        if hit(self.mic_toggle) {
+            return Some(VoiceToggleClicked);
         }
         if let Some((presentation_id, request)) = &self.permission {
             if source != crate::desktop::InputSource::Physical {

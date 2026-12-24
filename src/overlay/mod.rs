@@ -9,6 +9,7 @@ use crate::desktop::{NormPoint, Rect};
 
 pub mod companion;
 mod fake;
+pub mod hud_control;
 pub mod hud_snapshot;
 mod layout;
 #[cfg(target_os = "macos")]
@@ -219,6 +220,14 @@ pub struct HudContext {
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
     pub presentation: HudPresentation,
+    /// Live human-readable action readout shown in State 02 / State 05 (e.g. Clicking "Project settings"…).
+    pub action_readout: Option<std::sync::Arc<str>>,
+    /// Most recently completed action shown on line 1 of the State 05 drawer log.
+    pub last_completed_action: Option<std::sync::Arc<str>>,
+    /// Snapshot of queued follow-up tasks rendered in State 05 (QUEUE · N).
+    pub queued_tasks: Vec<hud_control::QueuedTask>,
+    /// Whether State 05 (Expanded Drawer + Task Queue) is currently expanded.
+    pub drawer_expanded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -977,6 +986,18 @@ pub enum OverlayEvent {
     CancelEdit,
     SubmitCommand(String),
     ResumeClicked,
+    /// Immediately pauses automation (and cancels any pending confirm gate), handing control to user.
+    TakeControlClicked,
+    /// Phase 2 hook: pauses automation and enters Pause & Annotate mode.
+    PauseAndAnnotateClicked,
+    /// Toggles State 02 (Active pill) <-> State 05 (Expanded Drawer + Task Queue).
+    ToggleDrawerClicked,
+    /// Phase 2 hook: toggles voice input or surfaces Phase 2 voice readiness notice.
+    VoiceToggleClicked,
+    /// Enqueues a follow-up task into the FIFO TaskQueue from the State 05 drawer.
+    QueueTaskSubmitted(String),
+    /// Removes a queued task by ID from the FIFO TaskQueue in the State 05 drawer.
+    QueueTaskRemoved(u64),
 }
 
 #[derive(Debug, Error)]

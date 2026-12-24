@@ -4,7 +4,7 @@
 
 // All calls (including asynchronous input-method callbacks) run on the main
 // thread. The receiver copies the bytes and updates the document synchronously.
-enum { DDMark = 1, DDInsert, DDUnmark, DDCancel, DDDelete, DDEnter };
+enum { DDMark = 1, DDInsert, DDUnmark, DDCancel, DDDelete, DDEnter, DDToggleLauncher };
 typedef void (*DDInput)(const void *, NSWindow *, unsigned, const char *, NSUInteger, NSRange, NSRange);
 static const NSRange unspecified = {NSNotFound, 0};
 
@@ -17,6 +17,7 @@ static const NSRange unspecified = {NSNotFound, 0};
     NSRange marked, selection;
     NSRect candidate;
     BOOL handlingKey, consumed;
+    NSVisualEffectView *backdrop;
 }
 @end
 
@@ -57,6 +58,13 @@ static const NSRange unspecified = {NSNotFound, 0};
 }
 
 - (void)keyDown:(NSEvent *)event {
+    // Option+Space toggles or focuses the DeskDive Launcher / Idle pill.
+    if (event.keyCode == 49 && (event.modifierFlags & NSEventModifierFlagOption) != 0) {
+        if (send) {
+            send(context, self.window, DDToggleLauncher, "", 0, unspecified, unspecified);
+        }
+        return;
+    }
     if (!active) return;
     // Escape discards instead of accepting via unmarkText. The physical
     // interruption monitor receives the Quartz event independently.
@@ -131,7 +139,35 @@ void deskdive_input_install(NSWindow *window, const void *context, DDInput send)
     view->send = send;
     view->document = @"";
     view->marked = unspecified;
+    view->backdrop = nil;
     window.contentView = view;
+}
+
+void deskdive_panel_apply_vibrancy(NSWindow *window, double corner_radius, NSView *content) {
+    DeskDiveInputView *view = (DeskDiveInputView *)window.contentView;
+    if (!view) return;
+    view.wantsLayer = YES;
+    if (view.layer) {
+        view.layer.cornerRadius = corner_radius;
+        view.layer.masksToBounds = YES;
+        view.layer.borderWidth = 1.0;
+        view.layer.borderColor = [[NSColor colorWithCalibratedWhite:0.0 alpha:0.08] CGColor];
+    }
+    if (!view->backdrop) {
+        NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:view.bounds];
+        fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        fx.material = NSVisualEffectMaterialPopover;
+        fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        fx.state = NSVisualEffectStateActive;
+        fx.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        view->backdrop = fx;
+    }
+    view->backdrop.frame = view.bounds;
+    if (content) {
+        view.subviews = @[view->backdrop, content];
+    } else {
+        view.subviews = @[view->backdrop];
+    }
 }
 
 void deskdive_input_sync(NSWindow *window, const char *bytes, NSUInteger length,

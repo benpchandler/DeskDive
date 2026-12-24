@@ -14,8 +14,9 @@ use crate::i18n::{I18nCatalog, MsgKey};
 const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
+const EMERALD: Color = Color::rgb(0x10, 0xB9, 0x81);
+const PURE_WHITE: Color = Color::rgb(255, 255, 255);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
-const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
 const DARK: Color = Color::rgba(20, 21, 24, 250);
 const RIM: Color = Color::rgb(116, 116, 119);
@@ -816,14 +817,25 @@ impl Renderer {
                     }
                     PathBuilder::from_circle(x, y, *radius_px as f32)
                 }
-                OverlayShape::Box { bounds } => rounded(
-                    Rect {
+                OverlayShape::Box { bounds } => {
+                    let local_box = Rect {
                         x: bounds.x.saturating_sub(workspace.x),
                         y: bounds.y.saturating_sub(workspace.y),
                         ..*bounds
-                    },
-                    6.0,
-                ),
+                    };
+                    if let Some(box_path) =
+                        rounded(local_box, hud_control::TARGET_BOX_RADIUS_PT * scale)
+                    {
+                        fill(&mut canvas, &box_path, alpha(EMERALD, 0.06));
+                        stroke(
+                            &mut canvas,
+                            &box_path,
+                            EMERALD,
+                            hud_control::TARGET_BOX_STROKE_PT * scale,
+                        );
+                    }
+                    continue;
+                }
                 OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
                     let anchor = at
@@ -1168,7 +1180,7 @@ impl Renderer {
                     fill(
                         &mut p,
                         &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
+                        EMERALD,
                     );
                     stroke(
                         &mut p,
@@ -1345,43 +1357,26 @@ impl Marks<'_> {
 
     fn target(&mut self, b: Option<Rect>, (x, y): (f32, f32), opacity: f32) {
         let s = self.scale;
-        if let Some(rect) = b {
-            if let Some(path) = rounded(rect, 8. * s) {
-                self.mark(&path, 3.);
-                fill(self.pixels, &path, alpha(GLASS_GLOW, opacity * 0.08));
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(SOFT_SHADOW, opacity * 0.18),
-                    2.6 * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_LINE, opacity * 0.85),
-                    1.4 * s,
-                );
-            }
-        } else if let Some(path) = PathBuilder::from_circle(x, y, 21.0 * s) {
-            self.mark(&path, 4.);
+        if let Some(rect) = b
+            && let Some(path) = rounded(rect, hud_control::TARGET_BOX_RADIUS_PT * s)
+        {
+            self.mark(&path, 3.);
+            fill(self.pixels, &path, alpha(EMERALD, opacity * 0.06));
             stroke(
                 self.pixels,
                 &path,
-                alpha(GLASS_GLOW, opacity * 0.22),
-                4. * s,
+                alpha(EMERALD, opacity),
+                hud_control::TARGET_BOX_STROKE_PT * s,
             );
-            stroke(
-                self.pixels,
-                &path,
-                alpha(SOFT_SHADOW, opacity * 0.18),
-                2.4 * s,
-            );
-            stroke(
-                self.pixels,
-                &path,
-                alpha(GLASS_LINE, opacity * 0.78),
-                1.35 * s,
-            );
+        }
+        // Subtle emerald click-point dot + translucent outer ring.
+        if let Some(ring) = PathBuilder::from_circle(x, y, 9.0 * s) {
+            self.mark(&ring, 2.);
+            fill(self.pixels, &ring, alpha(EMERALD, opacity * 0.20));
+        }
+        if let Some(dot) = PathBuilder::from_circle(x, y, 3.5 * s) {
+            self.mark(&dot, 1.);
+            fill(self.pixels, &dot, alpha(EMERALD, opacity));
         }
     }
 }
@@ -1478,6 +1473,31 @@ impl Renderer {
                 ..r
             });
             marks.target(b, point(target.point), opacity);
+            // Non-overlapping DeskDive · Clicking micro-tag anchored 5px below target box.
+            if let Some(local_box) = b {
+                let tag_text = "DeskDive · Clicking";
+                let local_workspace = Rect {
+                    x: 0,
+                    y: 0,
+                    width: workspace.width,
+                    height: workspace.height,
+                };
+                let (tw, th) =
+                    label_size(&mut self.fonts, tag_text, s * 0.85, local_workspace, true);
+                let tag_rect = hud_control::micro_tag_rect(local_box, local_workspace, tw, th, s);
+                if let Some(tag_path) = rounded(tag_rect, 6.0 * s) {
+                    marks.mark(&tag_path, 2.);
+                    fill(marks.pixels, &tag_path, alpha(EMERALD, opacity));
+                    self.text(
+                        marks.pixels,
+                        tag_rect,
+                        tag_text,
+                        alpha(PURE_WHITE, opacity),
+                        (11.0 * s, Weight::SEMIBOLD, Align::Center),
+                        false,
+                    );
+                }
+            }
         }
         if let Some((from, to)) = cues.drag {
             let (x, y) = point(from);

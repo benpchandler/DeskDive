@@ -144,6 +144,10 @@ pub(super) struct Owner {
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
+    pub(super) task_queue: crate::overlay::hud_control::TaskQueue,
+    pub(super) drawer_expanded: bool,
+    pub(super) action_readout: Option<Arc<str>>,
+    pub(super) last_completed_action: Option<Arc<str>>,
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
@@ -337,6 +341,10 @@ impl Owner {
             active_command: None,
             hud_command: None,
             hud_seq: Arc::default(),
+            task_queue: crate::overlay::hud_control::TaskQueue::new(),
+            drawer_expanded: false,
+            action_readout: None,
+            last_completed_action: None,
             has_partial: false,
             review_observation: None,
             instant_turn: false,
@@ -955,6 +963,61 @@ impl Owner {
                     }
                 }
             }
+            OverlayEvent::TakeControlClicked => {
+                if let Some(pending) = self.pending.as_ref() {
+                    let review_id = pending.prompt.review_id;
+                    let _ = self.cancel_review(review_id).await;
+                }
+                if self.status.state != Terminated {
+                    let _ = self.pause_for(PauseCause::Operator).await;
+                }
+            }
+            OverlayEvent::PauseAndAnnotateClicked => {
+                // Phase 2 hook: pause automation now; Phase 2 will attach the
+                // warm-amber selection box and editable You · Note bubble.
+                if self.status.state != Terminated {
+                    let _ = self.pause_for(PauseCause::Operator).await;
+                }
+                tracing::info!(
+                    target: "deskdive::control",
+                    "Pause & Annotate triggered (Phase 2 annotation overlay hook)"
+                );
+            }
+            OverlayEvent::ToggleDrawerClicked => {
+                self.drawer_expanded = !self.drawer_expanded;
+                let _ = self.present().await;
+            }
+            OverlayEvent::VoiceToggleClicked => {
+                if self.speech.is_some() {
+                    self.muted = !self.muted;
+                    self.refresh_local_panel();
+                } else {
+                    tracing::info!(
+                        target: "deskdive::control",
+                        "Voice toggle clicked (Phase 2 voice provider hook)"
+                    );
+                }
+                let _ = self.present().await;
+            }
+            OverlayEvent::QueueTaskSubmitted(text) => {
+                if self.task_queue.enqueue(text).is_some() {
+                    if matches!(self.status.state, Ready | Listening)
+                        && self.remote.edit_destination
+                            == crate::host::CommandDestination::LocalBrain
+                        && let Some(next) = self.task_queue.pop_next()
+                    {
+                        self.command(CommandOrigin::LocalText, next.prompt, None)
+                            .await;
+                    } else {
+                        let _ = self.present().await;
+                    }
+                }
+            }
+            OverlayEvent::QueueTaskRemoved(id) => {
+                if self.task_queue.remove(id).is_some() {
+                    let _ = self.present().await;
+                }
+            }
         }
     }
 
@@ -1062,6 +1125,10 @@ impl Owner {
             notice: matches!(self.input_use, InputUse::Pointing(_))
                 .then_some(crate::i18n::MsgKey::PointingActive)
                 .or_else(|| self.supervision().messages().next()),
+            action_readout: self.action_readout.clone(),
+            last_completed_action: self.last_completed_action.clone(),
+            queued_tasks: self.task_queue.list(),
+            drawer_expanded: self.drawer_expanded,
             ..Default::default()
         }
     }

@@ -64,6 +64,7 @@ unsafe extern "C" {
     );
     fn deskdive_input_anchor(window: Id, local: CGRect);
     fn deskdive_input_focus(window: Id, editing: bool, discard: bool) -> bool;
+    fn deskdive_panel_apply_vibrancy(window: Id, corner_radius: f64, content: Id);
 }
 
 fn sync_document(window: Id, editor: &Editor) {
@@ -394,9 +395,8 @@ impl Panel {
             if self.1 {
                 // Replacing the input view on a scale or anchor change would
                 // resign first responder and end the current conversion.
-                let view = msg!(self.0, c"contentView", Id);
-                let images = msg!(class(c"NSArray"), c"arrayWithObject:", Id, Id => content);
-                msg!(view, c"setSubviews:", (), Id => images);
+                let radius = (frame.size.height * 0.5).min(20.0);
+                deskdive_panel_apply_vibrancy(self.0, radius, content);
             } else {
                 msg!(self.0, c"setContentView:", (), Id => content);
             }

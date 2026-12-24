@@ -316,7 +316,13 @@ async fn launch(
         models.brain = deskdive::models::brain::with_standalone_trace(models.brain);
     }
     let headless = match command {
-        Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
+        Command::Mcp { headless, .. } => {
+            !deskdive::overlay::hud_control::mcp_hud_should_be_visible(
+                *headless,
+                desktop.capabilities().capture,
+                hud.style,
+            )
+        }
         Command::Run { headless, .. } => *headless,
         _ => false,
     };

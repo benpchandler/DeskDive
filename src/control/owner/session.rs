@@ -117,6 +117,16 @@ impl Owner {
         {
             self.report_error(error);
         }
+        // Automatically start the next queued task in FIFO order once the active task finishes.
+        if was_running
+            && matches!(self.status.state, Ready | Listening)
+            && self.remote.edit_destination == crate::host::CommandDestination::LocalBrain
+            && let Some(next) = self.task_queue.pop_next()
+        {
+            self.last_completed_action = self.action_readout.take();
+            self.command(CommandOrigin::LocalText, next.prompt, None)
+                .await;
+        }
     }
 
     pub(super) async fn reset_session(

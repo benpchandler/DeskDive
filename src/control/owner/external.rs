@@ -915,6 +915,53 @@ impl Owner {
                             options,
                             ..Destination::new(self.proposal_origin())
                         };
+                        if let Update::Ready(ref action) = update {
+                            let (phase, readout, _tag) =
+                                crate::overlay::hud_control::mcp_action_readout(action);
+                            self.last_completed_action =
+                                self.action_readout.replace(Arc::from(readout));
+                            let cues = self.feedback();
+                            cues.send(crate::overlay::HudCueKind::Phase(phase));
+                            if let Some(obs) = self.last.as_ref() {
+                                let target_point = match action {
+                                    Action::Click {
+                                        target: Target::Point(p),
+                                        ..
+                                    }
+                                    | Action::Move {
+                                        target: Target::Point(p),
+                                    }
+                                    | Action::Scroll {
+                                        target: Target::Point(p),
+                                        ..
+                                    } => p.to_pixel(obs.bounds).ok(),
+                                    Action::Drag {
+                                        to: Target::Point(p),
+                                        ..
+                                    } => p.to_pixel(obs.bounds).ok(),
+                                    _ => None,
+                                };
+                                if let Some((px, py)) = target_point {
+                                    let highlight_box = Rect {
+                                        x: px.saturating_sub(24).max(obs.bounds.x),
+                                        y: py.saturating_sub(16).max(obs.bounds.y),
+                                        width: 48,
+                                        height: 32,
+                                    };
+                                    cues.send(crate::overlay::HudCueKind::Target(
+                                        crate::overlay::HudTarget {
+                                            point: (px, py),
+                                            bounds: Some(highlight_box),
+                                        },
+                                    ));
+                                    if matches!(action, Action::Click { .. }) {
+                                        cues.send(crate::overlay::HudCueKind::Click {
+                                            at: (px, py),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         let envelope = Envelope {
                             session_id: self.status.session_id.clone(),
                             generation_id: self.status.generation_id,
