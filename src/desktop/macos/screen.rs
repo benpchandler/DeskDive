@@ -576,6 +576,99 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     coverage
 }
 
+// Opt-in click-through overlay allowlist: bundle_id:WindowName per line in
+// ~/.config/deskdive/overlay-allowlist.txt, or DESKDIVE_OVERLAY_ALLOWLIST
+// (newline-separated) which overrides the file. Missing or unreadable means
+// empty, which keeps the upstream fail-closed behavior.
+fn parse_overlay_allowlist(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let (bundle, name) = line.split_once(':')?;
+            (!bundle.is_empty() && !name.is_empty()).then(|| (bundle.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+fn overlay_allowlist() -> Vec<(String, String)> {
+    if let Some(env) = std::env::var_os("DESKDIVE_OVERLAY_ALLOWLIST") {
+        return parse_overlay_allowlist(&env.to_string_lossy());
+    }
+    std::env::var_os("HOME")
+        .and_then(|home| {
+            std::fs::read_to_string(
+                std::path::Path::new(&home).join(".config/deskdive/overlay-allowlist.txt"),
+            )
+            .ok()
+        })
+        .map(|text| parse_overlay_allowlist(&text))
+        .unwrap_or_default()
+}
+
+fn covers_display(rect: CGRect, display: CGRect) -> bool {
+    const TOLERANCE: f64 = 2.0;
+    (rect.origin.x - display.origin.x).abs() <= TOLERANCE
+        && (rect.origin.y - display.origin.y).abs() <= TOLERANCE
+        && (rect.size.width - display.size.width).abs() <= TOLERANCE
+        && (rect.size.height - display.size.height).abs() <= TOLERANCE
+}
+
+// Pure decision: skip only when pid/id are valid, the exact (bundle, name)
+// pair is allowlisted, and the window matches a display's full point bounds.
+fn overlay_skippable(
+    allowlist: &[(String, String)],
+    bundle: Option<&str>,
+    name: Option<&str>,
+    pid: i32,
+    id: u32,
+    rect: CGRect,
+    displays: &[CGRect],
+) -> bool {
+    if allowlist.is_empty() || pid <= 0 || id == 0 {
+        return false;
+    }
+    let (Some(bundle), Some(name)) = (bundle, name) else {
+        return false;
+    };
+    if bundle.is_empty() || name.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|(b, n)| b == bundle && n == name)
+        && displays.iter().any(|d| covers_display(rect, *d))
+}
+
+fn allowlisted_overlay(dict: CFRef, screens: &[Screen], pid: i32, id: u32) -> bool {
+    let allowlist = overlay_allowlist();
+    if allowlist.is_empty() || pid <= 0 || id == 0 {
+        return false;
+    }
+    let Some(rect) = window_rect(dict) else {
+        return false;
+    };
+    let name = unsafe {
+        let text = msg!(
+            CFDictionaryGetValue(dict, window::kCGWindowName.cast()),
+            c"UTF8String",
+            *const c_char
+        );
+        (!text.is_null())
+            .then(|| CStr::from_ptr(text).to_str().ok())
+            .flatten()
+    };
+    let bundle = bundle_id(pid);
+    let displays: Vec<CGRect> = screens.iter().map(|s| s.points).collect();
+    overlay_skippable(
+        &allowlist,
+        bundle.as_deref(),
+        name,
+        pid,
+        id,
+        rect,
+        &displays,
+    )
+}
+
 // Ordinary capture samples Quartz ordering only. NSWorkspace may be stale on a
 // capture worker, and AXFocusedApplication can hang even with a messaging timeout.
 // AX focus checks run on the independent entry worker. Recording separately polls
@@ -623,7 +716,11 @@ pub(super) fn front_window(
                         || pid as u32 != std::process::id()
                         || HUD.lock().ok()?.snapshot()?.0[0] != id
                     {
-                        return None;
+                        // An opt-in allowlisted click-through overlay is skipped
+                        // only when it covers a whole display.
+                        if !allowlisted_overlay(*dict, screens, pid, id) {
+                            return None;
+                        }
                     }
                 }
                 continue;
@@ -731,6 +828,106 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_allowlist_skips_only_exact_full_display_overlays() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let display = rect(0., 0., 1800., 1169.);
+        let displays = [display];
+        let grok = "com.anysphere.sand";
+        let list = parse_overlay_allowlist(
+            "# comment\n\ncom.anysphere.sand:Sand\nbroken\n:Sand\ncom.x:\n",
+        );
+        assert_eq!(list, vec![(grok.to_string(), "Sand".to_string())]);
+        let check = |list: &[(String, String)], bundle, name, pid, id, r| {
+            overlay_skippable(list, bundle, name, pid, id, r, &displays)
+        };
+        // Matching overlay covering the full display is skipped.
+        assert!(check(&list, Some(grok), Some("Sand"), 43520, 6033, display));
+        assert!(check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6034,
+            rect(1., -1., 1799., 1170.5)
+        ));
+        // Visible bottom-right nugget and popups still block.
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6031,
+            rect(1354., 1037., 442., 176.)
+        ));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6035,
+            rect(660., 443., 480., 220.)
+        ));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6032,
+            rect(547., 316., 707., 474.)
+        ));
+        // Different bundle, different or missing title, case mismatch.
+        assert!(!check(
+            &list,
+            Some("com.example.other"),
+            Some("Sand"),
+            1,
+            2,
+            display
+        ));
+        assert!(!check(&list, None, Some("Sand"), 1, 2, display));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Grok Bot"),
+            43520,
+            6029,
+            display
+        ));
+        assert!(!check(&list, Some(grok), None, 43520, 6029, display));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("sand"),
+            43520,
+            6033,
+            display
+        ));
+        assert!(!check(
+            &list,
+            Some("com.anysphere.Sand"),
+            Some("Sand"),
+            43520,
+            6033,
+            display
+        ));
+        // Invalid pid/id.
+        assert!(!check(&list, Some(grok), Some("Sand"), 0, 6033, display));
+        assert!(!check(&list, Some(grok), Some("Sand"), 43520, 0, display));
+        // Empty allowlist fails closed.
+        assert!(!check(&[], Some(grok), Some("Sand"), 43520, 6033, display));
+        assert!(parse_overlay_allowlist("").is_empty());
+        // Partial display coverage (full width, not full height) blocks.
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6033,
+            rect(0., 0., 1800., 1100.)
+        ));
+    }
 
     #[test]
     fn coverage_uses_native_ids_for_every_intersecting_window() {
