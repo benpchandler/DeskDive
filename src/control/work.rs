@@ -452,6 +452,12 @@ impl Work {
                     a.mark(id, Partial);
                 }
             }
+            Err(ControlError::Desktop(DesktopError::PinDenied(_))) => {
+                a.refuse(RefusalCode::PinDenied);
+                if sent.load(std::sync::atomic::Ordering::Relaxed) {
+                    a.mark(id, Partial);
+                }
+            }
             Err(_) if sent.load(std::sync::atomic::Ordering::Relaxed) => a.mark(id, Partial),
             Err(_) => a.mark(id, Uncertain),
         }

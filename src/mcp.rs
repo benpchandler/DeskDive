@@ -1110,6 +1110,11 @@ impl Dispatcher<'_> {
                         .then_some((caps.client_scope, caps.operations));
                     data["host_capabilities"] = json!(caps);
                 }
+                if name == "session_status"
+                    && let Some(pin_summary) = crate::control::pin::active_summary()
+                {
+                    data["pin"] = json!(pin_summary);
+                }
                 Ok(tool_result(data, false))
             }
             "desktop_observe" => self.observe(capture_params(args)?).await,
@@ -1286,6 +1291,18 @@ impl Dispatcher<'_> {
                 meta["envelope"] = json!(header);
                 if let Some(viewport) = &viewport {
                     meta["viewport"] = json!(viewport);
+                }
+                if let Some(pin_summary) = crate::control::pin::active_summary() {
+                    #[cfg(target_os = "macos")]
+                    let live_windows = crate::desktop::macos::screen::live_pinned_window_bounds();
+                    #[cfg(not(target_os = "macos"))]
+                    let live_windows: Vec<
+                        crate::control::pin::PinnedWindowBounds,
+                    > = Vec::new();
+                    meta["pin"] = json!({
+                        "summary": pin_summary,
+                        "live_windows": live_windows,
+                    });
                 }
                 session.views.lock().unwrap().last = Some(SentView {
                     bounds,
@@ -1569,7 +1586,10 @@ impl ClientSession<'_> {
         };
         match state {
             RequestState::Submitted(reply) => submission_result(*reply, inline, &self.views).await,
-            RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
+            RequestState::Refused(
+                code @ (control::RefusalCode::ConfirmationUnavailable
+                | control::RefusalCode::PinDenied),
+            ) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
                 data["request_id"] = json!(request_id);
                 data["state"] = json!(state);

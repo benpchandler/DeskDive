@@ -356,15 +356,51 @@ pub fn format_idle_status(
     last_action: Option<&str>,
     elapsed: Option<std::time::Duration>,
 ) -> String {
-    match last_action.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(action) => match elapsed {
-            Some(age) => format!(
-                "Armed / Idle · Last: {action} · {}",
-                format_relative_age(age)
-            ),
-            None => format!("Armed / Idle · Last: {action}"),
-        },
-        None => "Armed / Idle".to_owned(),
+    format_idle_status_with_pin(last_action, elapsed, None)
+}
+
+/// Format the persistent HUD idle readout with optional PID-pin summary, e.g.:
+/// "Armed / Idle · Pinned: 3 apps · Last: click · 4s ago"
+pub fn format_idle_status_with_pin(
+    last_action: Option<&str>,
+    elapsed: Option<std::time::Duration>,
+    pin: Option<&crate::control::pin::PinSummary>,
+) -> String {
+    let mut parts = vec!["Armed / Idle".to_owned()];
+    if let Some(summary) = pin {
+        let total = summary.procs.len();
+        let noun = if total == 1 { "app" } else { "apps" };
+        if summary.all_exited {
+            parts.push(format!("Pinned: 0/{total} {noun} (all exited)"));
+        } else {
+            parts.push(format!("Pinned: {total} {noun}"));
+        }
+    }
+    if let Some(action) = last_action.map(str::trim).filter(|s| !s.is_empty()) {
+        match elapsed {
+            Some(age) => parts.push(format!("Last: {action} · {}", format_relative_age(age))),
+            None => parts.push(format!("Last: {action}")),
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Format the persistent HUD active readout with optional PID-pin summary.
+pub fn format_active_status_with_pin(
+    current_action: Option<&str>,
+    pin: Option<&crate::control::pin::PinSummary>,
+) -> String {
+    let base = match current_action.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(action) => format!("Working · {action}…"),
+        None => "Working…".to_owned(),
+    };
+    match pin {
+        Some(summary) => {
+            let total = summary.procs.len();
+            let noun = if total == 1 { "app" } else { "apps" };
+            format!("{base} · Pinned: {total} {noun}")
+        }
+        None => base,
     }
 }
 

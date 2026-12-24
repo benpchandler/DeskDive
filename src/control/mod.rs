@@ -20,6 +20,7 @@ mod lineage;
 mod motion;
 mod native;
 mod owner;
+pub mod pin;
 pub mod policy;
 pub mod validation;
 mod work;

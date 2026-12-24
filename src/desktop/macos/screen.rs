@@ -216,6 +216,15 @@ fn is_resident_hud_canvas(pid: i32, id: u32) -> bool {
             .is_some_and(|(rpid, rid)| rpid == pid as u32 && rid == id)
 }
 
+fn is_resident_hud_pid(pid: i32) -> bool {
+    pid > 0
+        && RESIDENT_HUD_CANVAS
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|(rpid, _)| rpid == pid as u32)
+}
+
 use super::filter::{FilterCacheState, active_ids};
 
 #[unsafe(no_mangle)]
@@ -588,6 +597,230 @@ pub(super) fn bundle_id(pid: i32) -> Option<String> {
         let id = CStr::from_ptr(text).to_str().ok()?;
         (!id.trim().is_empty()).then(|| id.to_owned())
     }
+}
+
+pub(crate) fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    let _pool = Pool::new();
+    bundle_id(pid)
+}
+
+pub(crate) fn localized_name_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let _pool = Pool::new();
+    unsafe {
+        let app = msg!(class(c"NSRunningApplication"), c"runningApplicationWithProcessIdentifier:", objc::Id, i32 => pid);
+        if app.is_null() || msg!(app, c"processIdentifier", i32) != pid {
+            return None;
+        }
+        let name = msg!(app, c"localizedName", objc::Id);
+        let text = msg!(name, c"UTF8String", *const c_char);
+        if text.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(text).to_str().ok()?.trim();
+        (!s.is_empty()).then(|| s.to_owned())
+    }
+}
+
+pub(crate) fn frontmost_app_pid() -> Option<i32> {
+    let _pool = Pool::new();
+    unsafe {
+        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+        if workspace.is_null() {
+            return None;
+        }
+        let front = msg!(workspace, c"frontmostApplication", objc::Id);
+        if front.is_null() {
+            return None;
+        }
+        let pid = msg!(front, c"processIdentifier", i32);
+        (pid > 0).then_some(pid)
+    }
+}
+
+/// Topmost non-click-through window owner under a Quartz point, using the same
+/// occluder rules as `front_window` so both agree on click delivery.
+pub(crate) fn owner_under_point(
+    screens: &[Screen],
+    point: CGPoint,
+) -> Option<crate::control::pin::WindowOwner> {
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() {
+                return None;
+            }
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            if !rect.contains(&point) {
+                continue;
+            }
+            let layer = msg!(layer_ref, c"intValue", i32);
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if layer != 0 {
+                let own_canvas = id != 0
+                    && pid > 0
+                    && pid as u32 == std::process::id()
+                    && HUD
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.snapshot())
+                        .is_some_and(|(ids, _)| ids[0] == id);
+                if own_canvas
+                    || is_resident_hud_canvas(pid, id)
+                    || allowlisted_overlay(*dict, screens, pid, id)
+                {
+                    continue;
+                }
+            }
+            if pid <= 0 || id == 0 {
+                return None;
+            }
+            let owner_name = {
+                let text = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+            };
+            let is_deskdive_hud = pid as u32 == std::process::id() || is_resident_hud_pid(pid);
+            return Some(crate::control::pin::WindowOwner {
+                pid,
+                window_id: id,
+                layer,
+                owner_name,
+                bundle_id: bundle_id(pid),
+                is_deskdive_hud,
+            });
+        }
+    }
+    None
+}
+
+/// Frontmost visible layer-0 window owner for keyboard cross-check.
+pub(crate) fn frontmost_window_owner_live() -> Option<crate::control::pin::WindowOwner> {
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() {
+                return None;
+            }
+            let layer = msg!(layer_ref, c"intValue", i32);
+            if layer != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if pid <= 0 || id == 0 || window_rect(*dict).is_none() {
+                continue;
+            }
+            let owner_name = {
+                let text = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+            };
+            let is_deskdive_hud = pid as u32 == std::process::id() || is_resident_hud_pid(pid);
+            return Some(crate::control::pin::WindowOwner {
+                pid,
+                window_id: id,
+                layer,
+                owner_name,
+                bundle_id: bundle_id(pid),
+                is_deskdive_hud,
+            });
+        }
+    }
+    None
+}
+
+/// Live window bounds for currently pinned processes (used in desktop_observe metadata).
+pub(crate) fn live_pinned_window_bounds() -> Vec<crate::control::pin::PinnedWindowBounds> {
+    let Some(pin) = crate::control::pin::active() else {
+        return Vec::new();
+    };
+    let Ok(displays) = screens() else {
+        return Vec::new();
+    };
+    let _pool = Pool::new();
+    let Some(list) = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() || msg!(layer_ref, c"intValue", i32) != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if pid <= 0 || id == 0 {
+                continue;
+            }
+            if crate::control::pin::check_live_pid(pid).is_err() {
+                continue;
+            }
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            let Some(bounds) = pixel_bounds(&displays, rect) else {
+                continue;
+            };
+            let pinned_info = pin.procs().iter().find(|p| p.pid == pid);
+            let bundle = pinned_info
+                .map(|p| p.bundle_id.clone())
+                .or_else(|| bundle_id(pid))
+                .unwrap_or_default();
+            let app_name = pinned_info
+                .map(|p| p.app_name.clone())
+                .or_else(|| localized_name_for_pid(pid))
+                .unwrap_or_else(|| format!("pid-{pid}"));
+            out.push(crate::control::pin::PinnedWindowBounds {
+                pid,
+                window_id: id,
+                bundle_id: bundle,
+                app_name,
+                bounds,
+            });
+        }
+    }
+    out
 }
 
 fn window_rect(dict: CFRef) -> Option<CGRect> {

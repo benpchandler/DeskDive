@@ -18,7 +18,7 @@ mod filter;
 mod monitor;
 pub(crate) mod objc;
 pub(crate) mod protected;
-mod screen;
+pub(crate) mod screen;
 pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{
@@ -596,12 +596,26 @@ impl MacDesktop {
             .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))
     }
 
+    fn check_pin_pointer(&self, action: &str, location: CGPoint) -> Result<(), DesktopError> {
+        if !crate::control::pin::is_pinned() {
+            return Ok(());
+        }
+        let screens = self.screens.read().unwrap().clone();
+        let owner = screen::owner_under_point(&screens, location);
+        crate::control::pin::check_live_pointer(action, location.x, location.y, owner.as_ref())
+            .map_err(|denial| DesktopError::PinDenied(denial.to_string()))
+    }
+
     fn post_button(
         &self,
         button: MouseButton,
         pressed: bool,
         location: CGPoint,
     ) -> Result<(), DesktopError> {
+        // Always allow release edges through so buttons never get stuck.
+        if pressed {
+            self.check_pin_pointer("click", location)?;
+        }
         let (b, down, up, _) = button_events(button);
         let event = CGEvent::new_mouse_event(
             source(pressed)?,
@@ -731,6 +745,9 @@ impl Driver for MacDesktop {
             }
             None => (Button::Left, Event::MouseMoved),
         };
+        if held.is_some() {
+            self.check_pin_pointer("drag", p)?;
+        }
         let event = CGEvent::new_mouse_event(device, kind, p, button).map_err(event_error)?;
         let state = self.input.lock().unwrap();
         if state.held.last().copied() != held {
@@ -765,6 +782,7 @@ impl Driver for MacDesktop {
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
         let p = cursor()?;
         check_access()?;
+        self.check_pin_pointer("scroll", p)?;
         // The create-rule event is released after posting, just as CGEvent::drop does.
         unsafe {
             let wheel = CGEventCreateScrollWheelEvent2(
@@ -824,6 +842,24 @@ impl Driver for MacDesktop {
             .lock()
             .unwrap()
             .send_key(key, stroke, pressed, |flags| {
+                // Always allow release edges through so keys never get stuck.
+                if pressed && crate::control::pin::is_pinned() {
+                    let mut held_mods = Vec::new();
+                    if flags.contains(Flags::CGEventFlagCommand) {
+                        held_mods.push("Cmd".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagControl) {
+                        held_mods.push("Ctrl".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagAlternate) {
+                        held_mods.push("Option".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagShift) {
+                        held_mods.push("Shift".to_owned());
+                    }
+                    crate::control::pin::check_live_keyboard("key", Some(key), &held_mods)
+                        .map_err(|denial| DesktopError::PinDenied(denial.to_string()))?;
+                }
                 event.set_flags(flags);
                 post(&event);
                 Ok(())
@@ -839,6 +875,9 @@ impl Driver for MacDesktop {
             text,
             || Driver::text_entry_evidence(self),
             |ch| {
+                // Re-check pin before every character so focus changes mid-text stop immediately.
+                crate::control::pin::check_live_keyboard("text", None, &[])
+                    .map_err(|denial| DesktopError::PinDenied(denial.to_string()))?;
                 // Only the probe may outlive cancellation. Post both edges together
                 // on the applying task after it regains control.
                 let source = source(true)?;

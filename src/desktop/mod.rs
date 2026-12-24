@@ -714,6 +714,8 @@ pub enum DesktopError {
     InvalidInput(String),
     #[error("{0:?}")]
     Preflight(crate::control::RefusalCode),
+    #[error("{0}")]
+    PinDenied(String),
     #[error("Desktop operation cancelled")]
     Cancelled,
     #[error("Desktop operation failed: {0}")]

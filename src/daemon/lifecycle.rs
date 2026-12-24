@@ -143,4 +143,6 @@ pub struct DaemonStatus {
     pub watch: crate::daemon::WatchStatus,
     #[serde(default)]
     pub voice_device: crate::audio::VoiceDeviceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<crate::control::pin::PinSummary>,
 }

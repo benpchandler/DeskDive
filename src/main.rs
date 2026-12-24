@@ -607,6 +607,7 @@ struct LocalDaemonProcess {
     config: Option<PathBuf>,
     hud_args: Vec<String>,
     log_args: Vec<std::ffi::OsString>,
+    pin_args: Vec<String>,
     #[cfg(target_os = "linux")]
     session: Option<deskdive::session::Session>,
     hud: overlay::HudOptions,
@@ -620,6 +621,7 @@ impl LocalDaemonProcess {
             config: cli.config.clone(),
             hud_args: hud_override_args(cli),
             log_args: log_override_args(cli),
+            pin_args: cli.pin_args(),
             #[cfg(target_os = "linux")]
             session: cli.session,
             hud: cli.hud_options(&app),
@@ -702,7 +704,9 @@ impl DaemonProcess for LocalDaemonProcess {
         if let Some(cfg) = &self.config {
             cmd.args(["--config"]).arg(cfg);
         }
-        cmd.args(&self.hud_args).args(&self.log_args);
+        cmd.args(&self.hud_args)
+            .args(&self.log_args)
+            .args(&self.pin_args);
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
             cmd.args(["--session", session.id()]);
@@ -1249,6 +1253,11 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 #[cfg(unix)]
                 {
                     use futures::StreamExt;
+                    deskdive::control::pin::resolve_and_install_at_launch(
+                        &cli.allow_pids,
+                        &cli.allow_apps,
+                    )
+                    .map_err(|e| -> Error { e.into() })?;
                     let app = management_app_config(&cli)
                         .map(|(_, app)| app)
                         .unwrap_or_default();
@@ -1326,6 +1335,9 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
         let hud_locale = process.hud.locale;
         if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run))) {
+            deskdive::control::pin::resolve_and_install_at_launch(&cli.allow_pids, &cli.allow_apps)
+                .map_err(|e| -> Error { e.into() })
+                .inspect_err(|e| bootstrap.fail(StartupStage::Config, e.as_ref()))?;
             match process.run_until_signal(bootstrap).await {
                 Ok(Some(code)) => {
                     return Err(Box::new(ExitCodeError {
@@ -1355,6 +1367,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     }
     let app = cli_app_config(&cli)?;
     let command = cli.command.take().ok_or("Missing command")?;
+    if !matches!(command, Command::Bench { gui: false, .. }) {
+        deskdive::control::pin::resolve_and_install_at_launch(&cli.allow_pids, &cli.allow_apps)
+            .map_err(|e| -> Error { e.into() })?;
+    }
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
     let attached = if observe_only {
         None
@@ -1384,6 +1400,15 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     {
         if matches!(command, Command::Run { dev: true, .. }) {
             return Err("--dev requires a standalone session. A daemon is already running.".into());
+        }
+        {
+            let status = host.daemon_status().await?;
+            let local_pin = deskdive::control::pin::active_summary();
+            deskdive::control::pin::check_pin_compatibility(
+                local_pin.as_ref(),
+                status.pin.as_ref(),
+            )
+            .map_err(|e| -> Error { e.into() })?;
         }
         if cli.hud.is_some() {
             let status = host.daemon_status().await?;
@@ -1426,6 +1451,9 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     }
     let hud = cli.hud_options(&app);
     let hud_locale = hud.locale;
+    if matches!(command, Command::Mcp { .. }) {
+        deskdive::hud_session::verify_attach_compatibility().map_err(|e| -> Error { e.into() })?;
+    }
     let DesktopRuntime {
         server,
         models,

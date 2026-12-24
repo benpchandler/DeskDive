@@ -50,6 +50,7 @@ pub enum ReviewReason {
 #[serde(rename_all = "snake_case")]
 pub enum PolicyReason {
     AppNotAllowed,
+    PinDenied,
     UrlHostNotAllowed,
     ActionNotAllowed,
     IdentityUnavailable,
@@ -63,7 +64,7 @@ pub enum PolicyReason {
 impl PolicyReason {
     pub const fn message_key(self) -> crate::i18n::MsgKey {
         match self {
-            Self::AppNotAllowed => crate::i18n::MsgKey::PolicyAppNotAllowed,
+            Self::AppNotAllowed | Self::PinDenied => crate::i18n::MsgKey::PolicyAppNotAllowed,
             Self::UrlHostNotAllowed => crate::i18n::MsgKey::PolicyUrlHostNotAllowed,
             Self::ActionNotAllowed => crate::i18n::MsgKey::PolicyActionNotAllowed,
             Self::IdentityUnavailable => crate::i18n::MsgKey::PolicyIdentityUnavailable,
@@ -79,6 +80,7 @@ impl PolicyReason {
         match self {
             Self::ProtectedEntry => RefusalCode::ProtectedEntry,
             Self::EntryEvidenceRequired => RefusalCode::EntryEvidenceRequired,
+            Self::PinDenied => RefusalCode::PinDenied,
             Self::EvaluatorUnavailable => RefusalCode::PolicyUnavailable,
             Self::Expired => RefusalCode::StaleContext,
             Self::AppNotAllowed
@@ -345,6 +347,37 @@ impl PolicyGate {
         }
         let entry =
             state.check_entry(request, self.settings.require_verified_non_protected_entry)?;
+        if crate::control::pin::is_pinned() {
+            match &request.action {
+                PolicyAction::Native(ResolvedStep::LaunchApp(app)) => {
+                    if crate::control::pin::check_live_native("launch_app", app).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                PolicyAction::Native(ResolvedStep::OpenUrl(url)) => {
+                    if crate::control::pin::check_live_native("open_url", url).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                PolicyAction::Native(ResolvedStep::FocusWindow(target)) => {
+                    if crate::control::pin::check_live_native("focus_window", target).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                _ => {
+                    let window = if request.action.targets_point() {
+                        request.target.evidence.hit.as_ref()
+                    } else {
+                        request.target.evidence.foreground.as_ref()
+                    };
+                    if let Some(pid) = window.and_then(|w| w.process_id)
+                        && crate::control::pin::check_live_pid(pid as i32).is_err()
+                    {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+            }
+        }
         let config = &state.config;
         if config.denied_actions.contains(&class) {
             return Err(PolicyReason::ActionNotAllowed);

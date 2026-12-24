@@ -177,6 +177,7 @@ impl RefusalCode {
         match self {
             Self::ConfirmationUnavailable => crate::ui_copy::ERR_REVIEW_UNAVAILABLE,
             Self::PolicyDenied => "policy_denied",
+            Self::PinDenied => "pin_denied",
             Self::PolicyUnavailable => "policy_unavailable",
             Self::StaleTarget => "stale_target",
             Self::EntryEvidenceRequired => "entry_evidence_required",

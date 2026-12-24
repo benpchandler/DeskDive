@@ -119,6 +119,7 @@ pub enum RefusalCode {
     StreamStalled,
     PreflightUnavailable,
     PolicyDenied,
+    PinDenied,
     PolicyUnavailable,
     SurfaceRevoked,
     AdapterUnavailable,

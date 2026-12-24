@@ -184,6 +184,13 @@ impl SafetyAdmission {
         }
         if mode == ExecutionMode::DryRun {
             let frame = work.before().await?;
+            let active_pid = None;
+            if let Err(denial) = crate::control::pin::check_dry_run_update(update, active_pid) {
+                if let Some(attempt) = &work.attempt {
+                    attempt.refuse(super::RefusalCode::PinDenied);
+                }
+                return Ok(AdmissionDecision::Block(denial.to_string()));
+            }
             let action = match update {
                 Update::Ready(Action::Wait(delay)) => super::ResolvedAction::wait(&frame, *delay),
                 _ => work.resolve(update, &frame, frame.bounds).await?,

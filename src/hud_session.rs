@@ -31,6 +31,8 @@ pub struct HudSessionStatus {
     pub last_action: Option<String>,
     pub last_action_age_secs: Option<u64>,
     pub hud_window_ids: [u32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<crate::control::pin::PinSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,24 +181,19 @@ impl SessionState {
             last_action: self.last_action.clone(),
             last_action_age_secs: self.last_action_at.map(|t| t.elapsed().as_secs()),
             hud_window_ids,
+            pin: crate::control::pin::active_summary(),
         }
     }
 
     fn formatted_hud_text(&self) -> String {
+        let pin = crate::control::pin::active_summary();
         if self.active {
-            match self
-                .current_action
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(action) => format!("Working · {action}…"),
-                None => "Working…".into(),
-            }
+            hud_control::format_active_status_with_pin(self.current_action.as_deref(), pin.as_ref())
         } else {
-            hud_control::format_idle_status(
+            hud_control::format_idle_status_with_pin(
                 self.last_action.as_deref(),
                 self.last_action_at.map(|t| t.elapsed()),
+                pin.as_ref(),
             )
         }
     }
@@ -558,12 +555,35 @@ mod unix_impl {
     /// Ensure the resident `hud-session` process is running and return its status.
     /// Returns `None` when disabled (e.g. headless mode, tests without `DESKDIVE_HUD_SOCKET`,
     /// or `DESKDIVE_DISABLE_HUD_SESSION=1`).
+    /// Check pin compatibility against an already-running resident `hud-session`.
+    /// Returns `Err` if this process is pinned and the resident is unpinned or has
+    /// a different pin set.
+    pub fn verify_attach_compatibility() -> Result<(), String> {
+        if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
+            return Ok(());
+        }
+        let Ok(path) = default_socket_path() else {
+            return Ok(());
+        };
+        if let Ok(status) = ping_at(&path) {
+            let local_pin = crate::control::pin::active_summary();
+            crate::control::pin::check_pin_compatibility(local_pin.as_ref(), status.pin.as_ref())?;
+        }
+        Ok(())
+    }
+
     pub fn ensure_running() -> Option<HudSessionStatus> {
         if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
             return None;
         }
         let path = default_socket_path().ok()?;
+        let local_pin = crate::control::pin::active_summary();
         if let Ok(status) = ping_at(&path) {
+            if crate::control::pin::check_pin_compatibility(local_pin.as_ref(), status.pin.as_ref())
+                .is_err()
+            {
+                return None;
+            }
             register_canvas(&status);
             return Some(status);
         }
@@ -573,6 +593,17 @@ mod unix_impl {
         }
         let exe = std::env::current_exe().ok()?;
         let mut cmd = std::process::Command::new(exe);
+        if let Some(pin) = crate::control::pin::active() {
+            let pids = pin
+                .procs()
+                .iter()
+                .map(|p| p.pid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !pids.is_empty() {
+                cmd.args(["--allow-pid", &pids]);
+            }
+        }
         cmd.args(["hud-session", "run"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -661,6 +692,10 @@ pub use unix_impl::*;
 #[cfg(not(unix))]
 mod fallback_impl {
     use super::*;
+
+    pub fn verify_attach_compatibility() -> Result<(), String> {
+        Ok(())
+    }
 
     pub fn ensure_running() -> Option<HudSessionStatus> {
         None
