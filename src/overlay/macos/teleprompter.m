@@ -160,23 +160,46 @@ uint32_t deskdive_teleprompter_active_window_id(void) {
     scrollView.hasVerticalScroller = YES;
     scrollView.drawsBackground = NO;
 
-    textView = [[NSTextView alloc] initWithFrame:scrollView.bounds];
+    NSSize contentSize = scrollView.contentSize;
+    textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, contentSize.width, contentSize.height)];
+    textView.minSize = NSMakeSize(0.0, contentSize.height);
+    textView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    textView.verticallyResizable = YES;
+    textView.horizontallyResizable = NO;
     textView.editable = NO;
     textView.selectable = YES;
     textView.drawsBackground = NO;
-    textView.textContainerInset = NSMakeSize(2, 6);
-    textView.font = [NSFont systemFontOfSize:(CGFloat)fontSize weight:NSFontWeightMedium];
-    textView.textColor = [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
+    textView.textContainerInset = NSMakeSize(4, 8);
+    textView.textContainer.containerSize = NSMakeSize(contentSize.width, CGFLOAT_MAX);
+    textView.textContainer.widthTracksTextView = YES;
     textView.autoresizingMask = NSViewWidthSizable;
     scrollView.documentView = textView;
     [fx addSubview:scrollView];
+}
+
+- (void)applyBodyText:(NSString *)body {
+    if (!textView) return;
+    NSString *text = body ?: @"";
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineSpacing = 4.0;
+    para.paragraphSpacing = 8.0;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:(CGFloat)fontSize weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.10 alpha:1.0],
+        NSParagraphStyleAttributeName: para,
+    };
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    [textView.textStorage setAttributedString:attr];
+    [textView.layoutManager ensureLayoutForTextContainer:textView.textContainer];
+    [textView sizeToFit];
+    [textView setNeedsDisplay:YES];
 }
 
 - (void)syncControls {
     if (playButton) playButton.title = playing ? @"⏸" : @"▶";
     if (speedLabel) speedLabel.stringValue = [NSString stringWithFormat:@"%.1f×", speed];
     if (textView) {
-        textView.font = [NSFont systemFontOfSize:(CGFloat)fontSize weight:NSFontWeightMedium];
+        [self applyBodyText:textView.string];
     }
 }
 
@@ -274,7 +297,7 @@ void deskdive_teleprompter_show_text(const char *title_utf8, const char *body_ut
         DeskDiveTeleprompterController *ctrl = sharedController();
         [ctrl ensurePanel];
         ctrl->fileBadge.stringValue = title ?: @"notes.md";
-        ctrl->textView.string = body ?: @"";
+        [ctrl applyBodyText:body];
         [ctrl->scrollView.contentView scrollToPoint:NSZeroPoint];
         [ctrl->scrollView reflectScrolledClipView:ctrl->scrollView.contentView];
         [ctrl syncControls];

@@ -31,9 +31,9 @@ pub use fake::{FakeOverlay, NoopOverlay};
 pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 #[cfg(target_os = "macos")]
 pub use macos::run_with_appkit;
-pub use native::NativeOverlay;
 #[cfg(target_os = "linux")]
 pub use native::NativeOverlay as X11Overlay;
+pub use native::{NativeOverlay, ensure_live_hud_visible, publish_live_agent_note};
 pub use panel::PanelAction;
 pub use render::RenderedScene;
 

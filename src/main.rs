@@ -1380,7 +1380,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     print_result_localized(&serde_json::json!({"path":output}), false, hud_locale)?;
                 }
             }
-            Command::Mcp { .. } => {
+            Command::Mcp { headless, .. } => {
+                if !headless {
+                    deskdive::overlay::ensure_live_hud_visible();
+                }
                 tracing::info!(target: "deskdive::cli", "MCP ready on standard I/O");
                 mcp::serve_stdio(host.unwrap()).await?;
             }

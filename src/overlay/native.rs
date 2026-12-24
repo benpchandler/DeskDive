@@ -142,11 +142,47 @@ enum Command {
     ForceHide,
     #[allow(dead_code)]
     ForceRestore,
+    SetAgentNote(Option<phase2::AgentNote>),
+    EnsureVisible,
     Hide,
     Restore,
 }
 
 type Reply = Box<dyn FnOnce(ResultOf<()>) + Send>;
+type LiveHook = (
+    std::sync::Weak<mpsc::Sender<(Command, Reply)>>,
+    Option<Arc<dyn Fn() + Send + Sync>>,
+);
+
+static LIVE_OVERLAY: std::sync::LazyLock<Mutex<Option<LiveHook>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// Publish a live Synchronized Agent On-Screen Note directly to the running NativeOverlay,
+/// triggering an immediate canvas redraw (even if overlay_annotate has zero shapes).
+pub fn publish_live_agent_note(note: Option<phase2::AgentNote>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetAgentNote(note), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Ensure the live native macOS Control HUD pill is mapped and visible (no-op in headless/test mode).
+pub fn ensure_live_hud_visible() {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::EnsureVisible, Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
 type Request = (Command, Reply);
 
 #[derive(Clone, Default)]
@@ -363,6 +399,9 @@ impl NativeOverlay {
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
         let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
+        if let Ok(mut slot) = LIVE_OVERLAY.lock() {
+            *slot = Some((Arc::downgrade(&tx), waker.clone()));
+        }
         Ok(Self {
             requests: Some(tx),
             shared,
@@ -582,6 +621,9 @@ struct Hud<S> {
     canvas: Option<Canvas>,
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
+    live_agent_note: Option<phase2::AgentNote>,
+    canvas_agent_note: Option<phase2::AgentNote>,
+    canvas_pause_annotate: phase2::PauseAnnotateSession,
     replay_visible: bool,
     pill: Option<Pixmap>,
     next_frame: Instant,
@@ -663,6 +705,9 @@ impl<S: Surfaces> Hud<S> {
             canvas: None,
             passive: None,
             canvas_presentation: HudPresentation::None,
+            live_agent_note: None,
+            canvas_agent_note: None,
+            canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
             replay_visible: false,
             pill: None,
             next_frame: Instant::now(),
@@ -1025,6 +1070,21 @@ impl<S: Surfaces> Hud<S> {
             Command::ForceHide => {
                 self.record_strategy(CaptureStrategy::Hide);
                 self.hide()
+            }
+            Command::SetAgentNote(note) => {
+                self.live_agent_note = note;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::EnsureVisible => {
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
             }
             Command::ForceRestore => self.restore(),
         }
@@ -1399,6 +1459,14 @@ impl<S: Surfaces> Hud<S> {
             || self.passive.is_some() != share
             || workspace != self.workspace
             || self.canvas_presentation != self.context.presentation
+            || self.canvas_agent_note
+                != self
+                    .context
+                    .agent_note
+                    .as_ref()
+                    .or(self.live_agent_note.as_ref())
+                    .cloned()
+            || self.canvas_pause_annotate != self.context.pause_annotate
             || self
                 .layout
                 .as_ref()
@@ -1412,12 +1480,30 @@ impl<S: Surfaces> Hud<S> {
             });
         if full {
             self.replay_visible = false;
-            let pixels = self.renderer.annotations(
+            let mut pixels = self.renderer.annotations(
                 &scene,
                 workspace,
                 &self.context.presentation,
                 layout.scale,
             )?;
+            if self.context.pause_annotate.is_active() {
+                self.renderer.render_pause_annotate(
+                    &mut pixels,
+                    &self.context.pause_annotate,
+                    workspace,
+                    layout.scale,
+                );
+            }
+            let effective_note = self
+                .context
+                .agent_note
+                .as_ref()
+                .or(self.live_agent_note.as_ref())
+                .cloned();
+            if let Some(note) = &effective_note {
+                self.renderer
+                    .render_agent_note(&mut pixels, note, workspace, layout.scale);
+            }
             // Split only the model's static marks, before any trusted or transient paint.
             let (base, passive) = if share {
                 (render::raster(workspace)?, Some(pixels))
@@ -1427,6 +1513,8 @@ impl<S: Surfaces> Hud<S> {
             self.passive = passive;
             self.canvas = Some(Canvas::new(base));
             self.canvas_presentation = self.context.presentation.clone();
+            self.canvas_agent_note = effective_note;
+            self.canvas_pause_annotate = self.context.pause_annotate.clone();
         }
         if authoritative {
             self.desired_editing = scene.pill == PillState::Editing;

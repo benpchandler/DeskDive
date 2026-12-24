@@ -699,6 +699,7 @@ impl Owner {
                 ..
             } => (client, request_id, mutation),
             ExternalRoute::Forward(ExternalRequest::Observe { roi: None, .. }) => {
+                crate::overlay::ensure_live_hud_visible();
                 let _ = reply.send(Ok(ExternalReply::Acknowledged));
                 return;
             }

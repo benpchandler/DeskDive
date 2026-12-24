@@ -607,6 +607,7 @@ fn handle_mcp_agent_note(args: Value) -> Result<Value, Value> {
         }
         _ => return Err(error(-32602, "Invalid overlay_agent_note action")),
     };
+    crate::overlay::publish_live_agent_note(note.clone());
     Ok(tool_result(json!({ "active_note": note }), false))
 }
 

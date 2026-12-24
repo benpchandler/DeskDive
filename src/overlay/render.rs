@@ -1544,7 +1544,6 @@ impl Renderer {
 
     /// Render the Phase 2 Pause & Annotate overlay (warm-amber screen-edge border,
     /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
-    #[allow(dead_code)]
     pub(crate) fn render_pause_annotate(
         &mut self,
         pixels: &mut Pixmap,
@@ -1647,7 +1646,6 @@ impl Renderer {
 
     /// Render a Phase 2 Synchronized Agent On-Screen Note card with optional
     /// orthogonal emerald leader line and viewport clamping.
-    #[allow(dead_code)]
     pub(crate) fn render_agent_note(
         &mut self,
         pixels: &mut Pixmap,
