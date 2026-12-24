@@ -338,6 +338,84 @@ pub fn micro_tag_rect(
     }
 }
 
+/// Format a compact relative age for the persistent HUD idle readout (e.g. "4s ago", "2m ago").
+pub fn format_relative_age(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
+    }
+}
+
+/// Format the persistent HUD idle readout between short tool calls, e.g.:
+/// "Armed / Idle · Last: click · 4s ago"
+pub fn format_idle_status(
+    last_action: Option<&str>,
+    elapsed: Option<std::time::Duration>,
+) -> String {
+    match last_action.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(action) => match elapsed {
+            Some(age) => format!(
+                "Armed / Idle · Last: {action} · {}",
+                format_relative_age(age)
+            ),
+            None => format!("Armed / Idle · Last: {action}"),
+        },
+        None => "Armed / Idle".to_owned(),
+    }
+}
+
+/// Derive a concise action label for an MCP tool call (used in persistent HUD readout).
+pub fn mcp_short_action_label(name: &str, args: &serde_json::Value) -> String {
+    match name {
+        "desktop_observe" => "observe".into(),
+        "desktop_act" => {
+            let act = args.get("action").and_then(|v| v.as_object());
+            if let Some(obj) = act {
+                if obj.contains_key("click") {
+                    return "click".into();
+                }
+                if obj.contains_key("scroll") {
+                    return "scroll".into();
+                }
+                if obj.contains_key("drag") {
+                    return "drag".into();
+                }
+                if obj.contains_key("move") {
+                    return "move".into();
+                }
+                if let Some(key) = obj.get("key") {
+                    if let Some(chord) = key.get("chord").and_then(|v| v.as_array()) {
+                        let joined = chord
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join("+");
+                        if !joined.is_empty() {
+                            return format!("key {joined}");
+                        }
+                    }
+                    return "key".into();
+                }
+                if obj.contains_key("text") {
+                    return "type".into();
+                }
+                if obj.contains_key("wait") {
+                    return "wait".into();
+                }
+            }
+            "act".into()
+        }
+        "overlay_annotate" => "annotate".into(),
+        "overlay_agent_note" => "agent note".into(),
+        "overlay_teleprompter" => "teleprompter".into(),
+        other => other.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +650,41 @@ mod tests {
         assert_eq!(
             layout.hit_test(&scene.pill, 106, 16, now, InputSource::Physical),
             Some(OverlayEvent::VoiceToggleClicked)
+        );
+    }
+
+    #[test]
+    fn idle_status_and_relative_age_formatting() {
+        use std::time::Duration;
+        assert_eq!(format_relative_age(Duration::from_secs(0)), "0s ago");
+        assert_eq!(format_relative_age(Duration::from_secs(4)), "4s ago");
+        assert_eq!(format_relative_age(Duration::from_secs(125)), "2m ago");
+        assert_eq!(format_relative_age(Duration::from_secs(3700)), "1h ago");
+
+        assert_eq!(format_idle_status(None, None), "Armed / Idle");
+        assert_eq!(
+            format_idle_status(Some("click"), Some(Duration::from_secs(4))),
+            "Armed / Idle · Last: click · 4s ago"
+        );
+        assert_eq!(
+            format_idle_status(Some("scroll"), None),
+            "Armed / Idle · Last: scroll"
+        );
+
+        assert_eq!(
+            mcp_short_action_label("desktop_observe", &serde_json::json!({})),
+            "observe"
+        );
+        assert_eq!(
+            mcp_short_action_label("desktop_act", &serde_json::json!({"action": {"click": {}}})),
+            "click"
+        );
+        assert_eq!(
+            mcp_short_action_label(
+                "desktop_act",
+                &serde_json::json!({"action": {"key": {"chord": ["cmd", "k"]}}})
+            ),
+            "key cmd+k"
         );
     }
 }

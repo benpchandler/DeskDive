@@ -52,7 +52,29 @@ pub async fn serve_stdio(
     host: &LocalHost,
     claim_dir: Option<std::path::PathBuf>,
 ) -> Result<(), McpError> {
-    serve_standalone(host, BufReader::new(io::stdin()), io::stdout(), claim_dir).await
+    serve_standalone(
+        host,
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        claim_dir,
+        false,
+    )
+    .await
+}
+
+pub async fn serve_stdio_with_hud_session(
+    host: &LocalHost,
+    claim_dir: Option<std::path::PathBuf>,
+    use_hud_session: bool,
+) -> Result<(), McpError> {
+    serve_standalone(
+        host,
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        claim_dir,
+        use_hud_session,
+    )
+    .await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
@@ -101,7 +123,7 @@ pub async fn serve_rw_standalone(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_standalone(&LocalHost::new(control), reader, writer, None).await
+    serve_standalone(&LocalHost::new(control), reader, writer, None, false).await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -169,9 +191,12 @@ async fn serve_standalone(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
     claim_dir: Option<std::path::PathBuf>,
+    use_hud_session: bool,
 ) -> Result<(), McpError> {
     let stop = StopWatcher::new(host.control()).await?;
-    let dispatcher = Dispatcher::new(host).with_call_claim(claim_dir);
+    let dispatcher = Dispatcher::new(host)
+        .with_call_claim(claim_dir)
+        .with_hud_session(use_hud_session);
     let result = serve_client(&dispatcher, reader, writer, Some(stop)).await;
     dispatcher.retire().await;
     result
@@ -380,6 +405,8 @@ pub struct Dispatcher<'a> {
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
     /// Standalone MCP only: claim runtime.lock for each desktop/overlay tool call.
     call_claim_dir: Option<std::path::PathBuf>,
+    /// Standalone non-headless MCP: hand HUD state to resident deskdive hud-session.
+    use_hud_session: bool,
     /// Shared by this process's overlapping tool calls (e.g. a priority Release
     /// arriving during a Hold) so they never contend on their own lock fd.
     call_claim: Arc<std::sync::Mutex<Option<control::DesktopClaim>>>,
@@ -405,6 +432,7 @@ impl<'a> Dispatcher<'a> {
             host,
             session: Mutex::default(),
             call_claim_dir: None,
+            use_hud_session: false,
             call_claim: Arc::default(),
             call_claim_refs: Arc::new(()),
             call_claim_serial: Arc::default(),
@@ -413,6 +441,11 @@ impl<'a> Dispatcher<'a> {
 
     fn with_call_claim(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.call_claim_dir = dir;
+        self
+    }
+
+    fn with_hud_session(mut self, enabled: bool) -> Self {
+        self.use_hud_session = enabled;
         self
     }
 
@@ -725,7 +758,9 @@ fn handle_mcp_agent_note(args: Value) -> Result<Value, Value> {
         }
         _ => return Err(error(-32602, "Invalid overlay_agent_note action")),
     };
-    crate::overlay::publish_live_agent_note(note.clone());
+    if !crate::hud_session::notify_agent_note_default(note.clone()) {
+        crate::overlay::publish_live_agent_note(note.clone());
+    }
     Ok(tool_result(json!({ "active_note": note }), false))
 }
 
@@ -985,9 +1020,28 @@ impl Dispatcher<'_> {
             }
             _ => None,
         };
+        struct HudActivityGuard {
+            action: String,
+        }
+        impl Drop for HudActivityGuard {
+            fn drop(&mut self) {
+                let _ =
+                    crate::hud_session::notify_activity_default(false, Some(self.action.clone()));
+            }
+        }
+        let mut _hud_guard: Option<HudActivityGuard> = None;
         if _claim.is_some() || (self.call_claim_dir.is_none() && tool_needs_desktop_claim(name)) {
-            // Show the Control HUD once a real desktop/overlay call arrives (no-op when headless).
-            crate::overlay::ensure_live_hud_visible();
+            let action = crate::overlay::hud_control::mcp_short_action_label(name, &args);
+            let resident_ready = self.use_hud_session
+                && crate::hud_session::ensure_running().is_some()
+                && crate::hud_session::notify_activity_default(true, Some(action.clone()))
+                    .is_some();
+            if resident_ready {
+                _hud_guard = Some(HudActivityGuard { action });
+            } else {
+                // Fallback: show local Control HUD once a real desktop/overlay call arrives (no-op when headless).
+                crate::overlay::ensure_live_hud_visible();
+            }
         }
         match name {
             "session_status" if args.get("get_result").is_some() => {
@@ -1037,6 +1091,9 @@ impl Dispatcher<'_> {
                 }
                 if name == "session_stop" {
                     self.host.stop().await.map_err(host_error)?;
+                    if self.use_hud_session {
+                        let _ = crate::hud_session::revoke_default();
+                    }
                 }
                 let (status, session) = self.read(name == "session_status").await?;
                 // A remote read never clears a physical pause.

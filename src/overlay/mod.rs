@@ -33,7 +33,10 @@ pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 pub use macos::run_with_appkit;
 #[cfg(target_os = "linux")]
 pub use native::NativeOverlay as X11Overlay;
-pub use native::{NativeOverlay, ensure_live_hud_visible, publish_live_agent_note};
+pub use native::{
+    NativeOverlay, dismiss_live_hud, ensure_live_hud_visible, publish_live_agent_note,
+    set_live_hud_status,
+};
 pub use panel::PanelAction;
 pub use render::RenderedScene;
 

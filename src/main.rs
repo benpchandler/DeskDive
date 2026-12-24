@@ -8,10 +8,10 @@ use deskdive::cli::{StartupCode, StartupFailure, StartupStage};
 use deskdive::{
     audio, bench,
     cli::{
-        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, ManagementError, bare_command,
-        dispatch_config, dispatch_credentials, dispatch_management, dispatch_provider,
-        dispatch_record, dispatch_session, dispatch_uplink, ipc_error_exit, ipc_management_output,
-        ipc_permission_denied_error, machine_error, print_result_localized,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, HudSessionCommand,
+        ManagementError, bare_command, dispatch_config, dispatch_credentials, dispatch_management,
+        dispatch_provider, dispatch_record, dispatch_session, dispatch_uplink, ipc_error_exit,
+        ipc_management_output, ipc_permission_denied_error, machine_error, print_result_localized,
     },
     config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
@@ -57,7 +57,8 @@ fn needs_appkit(cli: &Cli) -> bool {
         Some(Command::Run { headless, .. }) => !headless,
         Some(Command::Doctor { .. })
         | Some(Command::SelfCheck)
-        | Some(Command::Daemon(deskdive::cli::DaemonCommand::Run)) => true,
+        | Some(Command::Daemon(deskdive::cli::DaemonCommand::Run))
+        | Some(Command::HudSession(HudSessionCommand::Run)) => true,
         Some(Command::Bench { gui, .. }) => *gui,
         _ => false,
     }
@@ -1223,6 +1224,81 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         }
         _ => {}
     }
+    if let Some(Command::HudSession(action)) = cli.command.take() {
+        let locale = output_locale(&cli);
+        match action {
+            HudSessionCommand::Status => {
+                let status = deskdive::hud_session::status_default()?;
+                let value = match status {
+                    Some(s) => serde_json::json!({ "running": true, "status": s }),
+                    None => serde_json::json!({ "running": false }),
+                };
+                print_result_localized(&value, cli.json, locale)?;
+                return Ok(());
+            }
+            HudSessionCommand::Stop => {
+                let stopped = deskdive::hud_session::revoke_default()?;
+                print_result_localized(
+                    &serde_json::json!({ "stopped": stopped }),
+                    cli.json,
+                    locale,
+                )?;
+                return Ok(());
+            }
+            HudSessionCommand::Run => {
+                #[cfg(unix)]
+                {
+                    use futures::StreamExt;
+                    let app = management_app_config(&cli)
+                        .map(|(_, app)| app)
+                        .unwrap_or_default();
+                    let hud = cli.hud_options(&app);
+                    let overlay = overlay::platform_overlay_with_options(hud)?;
+                    let (revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
+                    let mut events = overlay.events();
+                    let stop_tx = revoke_tx.clone();
+                    let event_task = tokio::spawn(async move {
+                        while let Some(item) = events.next().await {
+                            if matches!(item, Ok(deskdive::overlay::OverlayEvent::StopClicked)) {
+                                let _ = stop_tx.send(true);
+                                break;
+                            }
+                        }
+                    });
+                    let sig_tx = revoke_tx.clone();
+                    let sig_task = tokio::spawn(async move {
+                        let mut sigterm = tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        )
+                        .ok();
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = async {
+                                if let Some(s) = sigterm.as_mut() {
+                                    s.recv().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                        let _ = sig_tx.send(true);
+                    });
+                    let socket_path = deskdive::hud_session::default_socket_path()?;
+                    let host = Arc::new(deskdive::hud_session::NativeHudSessionHost);
+                    let res =
+                        deskdive::hud_session::serve_on_socket(socket_path, host, revoke_rx).await;
+                    event_task.abort();
+                    sig_task.abort();
+                    drop(overlay);
+                    return res.map_err(Into::into);
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err("hud-session is only supported on Unix platforms".into());
+                }
+            }
+        }
+    }
     if matches!(
         cli.command,
         Some(
@@ -1399,10 +1475,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     print_result_localized(&serde_json::json!({"path":output}), false, hud_locale)?;
                 }
             }
-            Command::Mcp { .. } => {
+            Command::Mcp { headless, .. } => {
                 // The Control HUD appears on the first desktop/overlay tool call, not at idle boot.
                 tracing::info!(target: "deskdive::cli", "MCP ready on standard I/O");
-                mcp::serve_stdio(host.unwrap(), mcp_claim_dir).await?;
+                mcp::serve_stdio_with_hud_session(host.unwrap(), mcp_claim_dir, !headless).await?;
             }
             _ => unreachable!(),
         }
@@ -1441,6 +1517,7 @@ fn start(cli: Cli, mut bootstrap: Bootstrap) -> Result<(), Error> {
         cli.command,
         Some(
             Command::Daemon(DaemonCommand::Run)
+                | Command::HudSession(HudSessionCommand::Run)
                 | Command::Run { .. }
                 | Command::Mcp { .. }
                 | Command::Bench { .. }
@@ -1673,6 +1750,9 @@ fn appkit_only_starts_for_commands_that_use_the_hud() {
     assert!(check(&["deskdive", "doctor"]));
     assert!(check(&["deskdive", "self-check"]));
     assert!(check(&["deskdive", "daemon", "run"]));
+    assert!(check(&["deskdive", "hud-session", "run"]));
+    assert!(!check(&["deskdive", "hud-session", "status"]));
+    assert!(!check(&["deskdive", "hud-session", "stop"]));
 }
 
 #[cfg(all(test, target_os = "linux"))]

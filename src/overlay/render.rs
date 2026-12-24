@@ -1271,6 +1271,9 @@ impl Renderer {
                     if *state == PillState::Terminated {
                         fill(&mut p, &path, MUTED);
                         StatusStopped
+                    } else if layout.status_override.is_some() {
+                        fill(&mut p, &path, EMERALD);
+                        StatusReady
                     } else {
                         stroke(&mut p, &path, INK, 1.8 * s);
                         StatusReady
@@ -1288,10 +1291,17 @@ impl Renderer {
                     true,
                 );
             } else if *state != PillState::Editing {
+                let text = if layout.notice.is_none()
+                    && let Some(custom) = layout.status_override.as_deref()
+                {
+                    custom
+                } else {
+                    c.text(layout.notice.unwrap_or(key))
+                };
                 self.wrapped(
                     &mut p,
                     layout.status,
-                    c.text(layout.notice.unwrap_or(key)),
+                    text,
                     s,
                     Weight::SEMIBOLD,
                     Align::Left,
@@ -2187,5 +2197,36 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn pill_renders_custom_idle_status_override() {
+        let mut renderer = Renderer::new();
+        let scene = Scene {
+            revision: 1,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+            },
+            shapes: vec![],
+            pill: PillState::Ready,
+        };
+        let layout = PillLayout::layout_with_status(
+            &scene,
+            scene.bounds,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut renderer.fonts,
+            true,
+            None,
+            Some("Armed / Idle · Last: click · 4s ago"),
+        );
+        let pixmap = renderer
+            .pill(&scene.pill, &layout, "", None)
+            .expect("pill renders custom idle status");
+        assert_eq!(pixmap.width(), layout.bounds.width);
+        assert_eq!(pixmap.height(), layout.bounds.height);
     }
 }

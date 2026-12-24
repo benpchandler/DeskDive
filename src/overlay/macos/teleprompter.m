@@ -71,7 +71,9 @@ uint32_t deskdive_teleprompter_active_window_id(void) {
     panel.movableByWindowBackground = YES;
     panel.level = NSStatusWindowLevel;
     panel.collectionBehavior =
-        NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorStationary
+        | NSWindowCollectionBehaviorFullScreenAuxiliary;
     panel.sharingType = NSWindowSharingNone;
     panel.minSize = NSMakeSize(280.0, 160.0);
     panel.releasedWhenClosed = NO;

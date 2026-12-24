@@ -341,6 +341,13 @@ fn command_class() -> Result<Id, OverlayError> {
     }
 }
 
+/// NSStatusWindowLevel — floats above normal and floating application windows.
+pub(crate) const HUD_PANEL_LEVEL: isize = 25;
+/// NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0)
+/// | NSWindowCollectionBehaviorStationary (1 << 4)
+/// | NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8)
+pub(crate) const HUD_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
+
 struct Panel(Id, bool);
 
 impl Panel {
@@ -381,8 +388,8 @@ impl Panel {
             msg!(p, c"setBackgroundColor:", (), Id => msg!(class(c"NSColor"), c"clearColor", Id));
             msg!(p, c"setHasShadow:", (), ObjcBool => NO);
             msg!(p, c"setHidesOnDeactivate:", (), ObjcBool => NO);
-            msg!(p, c"setLevel:", (), isize => 25); // NSStatusWindowLevel
-            msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 8)); // all Spaces, full-screen auxiliary
+            msg!(p, c"setLevel:", (), isize => HUD_PANEL_LEVEL); // NSStatusWindowLevel
+            msg!(p, c"setCollectionBehavior:", (), usize => HUD_COLLECTION_BEHAVIOR);
             msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), ObjcBool => YES);
             msg!(p, c"setIgnoresMouseEvents:", (), ObjcBool => if canvas { YES } else { NO });
             Ok(Self(p, command))
@@ -1096,5 +1103,21 @@ impl Drop for Windows {
     fn drop(&mut self) {
         self.blur(false);
         let _ = self.set_visible(false);
+    }
+}
+
+#[cfg(test)]
+mod panel_behavior_tests {
+    use super::*;
+
+    #[test]
+    fn hud_panel_stays_topmost_and_stationary_across_spaces() {
+        const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+        const STATIONARY: usize = 1 << 4;
+        const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+        assert_eq!(HUD_PANEL_LEVEL, 25);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & STATIONARY, 0);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & FULL_SCREEN_AUXILIARY, 0);
     }
 }

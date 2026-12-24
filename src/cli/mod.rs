@@ -106,6 +106,9 @@ pub enum Command {
     #[command(subcommand)]
     /// Manage the resident daemon.
     Daemon(DaemonCommand),
+    #[command(subcommand, name = "hud-session")]
+    /// Manage the lightweight resident Control HUD and warm capture host.
+    HudSession(HudSessionCommand),
     /// Manage persistent profile memory.
     Memory {
         #[command(subcommand)]
@@ -325,6 +328,16 @@ pub enum DaemonCommand {
     Stop,
     Status,
     Logs,
+}
+
+#[derive(Subcommand)]
+pub enum HudSessionCommand {
+    /// Run the resident Control HUD host in the foreground (spawned automatically by MCP).
+    Run,
+    /// Show whether a resident Control HUD host is currently armed.
+    Status,
+    /// Stop and revoke the resident Control HUD host and dismiss the HUD.
+    Stop,
 }
 #[derive(Subcommand, Default)]
 pub enum MemoryCommand {

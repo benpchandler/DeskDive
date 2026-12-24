@@ -1,0 +1,860 @@
+//! Lightweight resident Control HUD & warm capture host (`deskdive hud-session`).
+//!
+//! Owns the persistent topmost macOS Control HUD across short-lived `deskdive mcp`
+//! and CLI tool calls without ever acquiring `runtime.lock`. Clients hand over
+//! activity state, agent notes, and single-display capture requests over a private
+//! Unix domain socket (`~/.config/deskdive/run/hud-session.sock`).
+
+use crate::desktop::Rect;
+use crate::overlay::{hud_control, phase2};
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Environment variable overriding the Unix socket path (used by tests).
+pub const HUD_SOCKET_ENV: &str = "DESKDIVE_HUD_SOCKET";
+/// Environment variable disabling auto-spawn of the resident HUD host.
+pub const DISABLE_HUD_SESSION_ENV: &str = "DESKDIVE_DISABLE_HUD_SESSION";
+
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudSessionStatus {
+    pub pid: u32,
+    pub armed: bool,
+    pub active: bool,
+    pub current_action: Option<String>,
+    pub last_action: Option<String>,
+    pub last_action_age_secs: Option<u64>,
+    pub hud_window_ids: [u32; 3],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HudSessionRequest {
+    Ping,
+    SetActivity {
+        active: bool,
+        action: Option<String>,
+    },
+    SetAgentNote {
+        note: Option<phase2::AgentNote>,
+    },
+    Capture {
+        display_id: u32,
+        bounds: Rect,
+        target_size: Option<(u32, u32)>,
+    },
+    Revoke,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HudSessionResponse {
+    Status(HudSessionStatus),
+    Captured {
+        width: u32,
+        height: u32,
+        warm: bool,
+        elapsed_ms: u64,
+    },
+    CaptureUnavailable {
+        reason: String,
+    },
+    Revoked,
+    Error {
+        message: String,
+    },
+}
+
+/// Default private socket path for the resident HUD host.
+pub fn default_socket_path() -> io::Result<PathBuf> {
+    if let Some(custom) = std::env::var_os(HUD_SOCKET_ENV)
+        && !custom.is_empty()
+    {
+        return Ok(PathBuf::from(custom));
+    }
+    let dir = crate::config::default_config_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "config directory"))?
+        .join("run");
+    Ok(dir.join("hud-session.sock"))
+}
+
+/// Host abstraction so `hud-session` server logic can be thoroughly unit-tested
+/// without touching AppKit or ScreenCaptureKit.
+pub trait HudSessionHost: Send + Sync + 'static {
+    fn show_status(&self, text: String);
+    fn set_agent_note(&self, note: Option<phase2::AgentNote>);
+    fn dismiss(&self);
+    fn hud_window_ids(&self) -> [u32; 3];
+    fn capture(
+        &self,
+        display_id: u32,
+        bounds: Rect,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<(RgbaImage, bool), String>;
+    fn stop_stream(&self);
+}
+
+/// Live host backed by the native macOS Control HUD and resident ScreenCaptureKit stream.
+pub struct NativeHudSessionHost;
+
+impl HudSessionHost for NativeHudSessionHost {
+    fn show_status(&self, text: String) {
+        crate::overlay::set_live_hud_status(Some(text));
+    }
+
+    fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
+        crate::overlay::publish_live_agent_note(note);
+    }
+
+    fn dismiss(&self) {
+        crate::overlay::dismiss_live_hud();
+    }
+
+    fn hud_window_ids(&self) -> [u32; 3] {
+        #[cfg(target_os = "macos")]
+        {
+            crate::desktop::macos::current_hud_window_ids()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            [0; 3]
+        }
+    }
+
+    fn capture(
+        &self,
+        display_id: u32,
+        bounds: Rect,
+        target_size: Option<(u32, u32)>,
+    ) -> Result<(RgbaImage, bool), String> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::desktop::macos::capture_for_hud_session(display_id, bounds, target_size)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (display_id, bounds, target_size);
+            Err("resident capture is only supported on macOS".into())
+        }
+    }
+
+    fn stop_stream(&self) {
+        #[cfg(target_os = "macos")]
+        crate::desktop::macos::stop_resident_stream();
+    }
+}
+
+struct SessionState {
+    armed: bool,
+    active: bool,
+    current_action: Option<String>,
+    last_action: Option<String>,
+    last_action_at: Option<Instant>,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            armed: true,
+            active: false,
+            current_action: None,
+            last_action: None,
+            last_action_at: None,
+        }
+    }
+
+    fn status(&self, hud_window_ids: [u32; 3]) -> HudSessionStatus {
+        HudSessionStatus {
+            pid: std::process::id(),
+            armed: self.armed,
+            active: self.active,
+            current_action: self.current_action.clone(),
+            last_action: self.last_action.clone(),
+            last_action_age_secs: self.last_action_at.map(|t| t.elapsed().as_secs()),
+            hud_window_ids,
+        }
+    }
+
+    fn formatted_hud_text(&self) -> String {
+        if self.active {
+            match self
+                .current_action
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(action) => format!("Working · {action}…"),
+                None => "Working…".into(),
+            }
+        } else {
+            hud_control::format_idle_status(
+                self.last_action.as_deref(),
+                self.last_action_at.map(|t| t.elapsed()),
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::{Mutex, watch};
+
+    fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Ok(())
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> io::Result<HudSessionRequest> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid hud-session request length",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        serde_json::from_slice(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    async fn write_response(
+        stream: &mut UnixStream,
+        response: &HudSessionResponse,
+        payload: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let json = serde_json::to_vec(response)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        stream.write_all(&(json.len() as u32).to_be_bytes()).await?;
+        stream.write_all(&json).await?;
+        if let Some(bytes) = payload {
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .await?;
+            stream.write_all(bytes).await?;
+        }
+        stream.flush().await
+    }
+
+    fn send_sync(
+        path: &Path,
+        request: &HudSessionRequest,
+        timeout: Duration,
+    ) -> io::Result<(HudSessionResponse, Option<Vec<u8>>)> {
+        let mut stream = StdUnixStream::connect(path)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let json = serde_json::to_vec(request)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        stream.write_all(&(json.len() as u32).to_be_bytes())?;
+        stream.write_all(&json)?;
+        stream.flush()?;
+
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf)?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid hud-session response length",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        let response: HudSessionResponse = serde_json::from_slice(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let payload = if matches!(response, HudSessionResponse::Captured { .. }) {
+            let mut plen_buf = [0u8; 4];
+            stream.read_exact(&mut plen_buf)?;
+            let plen = u32::from_be_bytes(plen_buf) as usize;
+            if plen > MAX_PAYLOAD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "hud-session capture payload too large",
+                ));
+            }
+            let mut pbuf = vec![0u8; plen];
+            stream.read_exact(&mut pbuf)?;
+            Some(pbuf)
+        } else {
+            None
+        };
+        Ok((response, payload))
+    }
+
+    struct SocketGuard(PathBuf);
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Run the resident `hud-session` server on `socket_path` until revoked via
+    /// socket request, HUD Stop button (`revoke_rx`), or signal.
+    pub async fn serve_on_socket(
+        socket_path: PathBuf,
+        host: Arc<dyn HudSessionHost>,
+        mut revoke_rx: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        ensure_parent_dir(&socket_path)?;
+        if socket_path.exists() {
+            // If an existing resident responds to Ping, do not clobber it.
+            if send_sync(
+                &socket_path,
+                &HudSessionRequest::Ping,
+                Duration::from_millis(250),
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        let _guard = SocketGuard(socket_path);
+
+        let state = Arc::new(Mutex::new(SessionState::new()));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        // Immediately show the persistent Armed / Idle HUD.
+        {
+            let text = state.lock().await.formatted_hud_text();
+            host.show_status(text);
+        }
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = revoke_rx.changed(), if !*revoke_rx.borrow() => {
+                    if *revoke_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let s = state.lock().await;
+                    if s.armed && !s.active && s.last_action_at.is_some() {
+                        let text = s.formatted_hud_text();
+                        drop(s);
+                        host.show_status(text);
+                    }
+                }
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else {
+                        continue;
+                    };
+                    let state = state.clone();
+                    let host = host.clone();
+                    let stop_tx = stop_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(req) = read_request(&mut stream).await else {
+                            return;
+                        };
+                        match req {
+                            HudSessionRequest::Ping => {
+                                let status = state.lock().await.status(host.hud_window_ids());
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::SetActivity { active, action } => {
+                                let (text, status) = {
+                                    let mut s = state.lock().await;
+                                    s.active = active;
+                                    if active {
+                                        s.current_action = action;
+                                    } else {
+                                        let completed = action.or_else(|| s.current_action.take());
+                                        if let Some(done) = completed {
+                                            s.last_action = Some(done);
+                                        }
+                                        s.current_action = None;
+                                        s.last_action_at = Some(Instant::now());
+                                    }
+                                    (s.formatted_hud_text(), s.status(host.hud_window_ids()))
+                                };
+                                host.show_status(text);
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::SetAgentNote { note } => {
+                                host.set_agent_note(note);
+                                let status = state.lock().await.status(host.hud_window_ids());
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::Capture { display_id, bounds, target_size } => {
+                                let started = Instant::now();
+                                let host_clone = host.clone();
+                                let captured = tokio::task::spawn_blocking(move || {
+                                    host_clone.capture(display_id, bounds, target_size)
+                                }).await;
+                                match captured {
+                                    Ok(Ok((img, warm))) => {
+                                        let (width, height) = img.dimensions();
+                                        let raw = img.into_raw();
+                                        let resp = HudSessionResponse::Captured {
+                                            width,
+                                            height,
+                                            warm,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                        };
+                                        let _ = write_response(&mut stream, &resp, Some(&raw)).await;
+                                    }
+                                    Ok(Err(reason)) => {
+                                        let _ = write_response(&mut stream, &HudSessionResponse::CaptureUnavailable { reason }, None).await;
+                                    }
+                                    Err(err) => {
+                                        let _ = write_response(&mut stream, &HudSessionResponse::CaptureUnavailable { reason: err.to_string() }, None).await;
+                                    }
+                                }
+                            }
+                            HudSessionRequest::Revoke => {
+                                state.lock().await.armed = false;
+                                let _ = write_response(&mut stream, &HudSessionResponse::Revoked, None).await;
+                                let _ = stop_tx.send(true);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        host.stop_stream();
+        host.dismiss();
+        Ok(())
+    }
+
+    pub fn ping_at(path: &Path) -> io::Result<HudSessionStatus> {
+        match send_sync(path, &HudSessionRequest::Ping, Duration::from_millis(400))? {
+            (HudSessionResponse::Status(s), _) => Ok(s),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected ping reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_activity_at(
+        path: &Path,
+        active: bool,
+        action: Option<String>,
+    ) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetActivity { active, action },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_activity reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_agent_note_at(
+        path: &Path,
+        note: Option<phase2::AgentNote>,
+    ) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetAgentNote { note },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Status(s), _) => Ok(s),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_agent_note reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn capture_at(
+        path: &Path,
+        display_id: u32,
+        bounds: Rect,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<(RgbaImage, bool, u64)> {
+        let (resp, payload) = send_sync(
+            path,
+            &HudSessionRequest::Capture {
+                display_id,
+                bounds,
+                target_size,
+            },
+            Duration::from_millis(1500),
+        )
+        .ok()?;
+        match (resp, payload) {
+            (
+                HudSessionResponse::Captured {
+                    width,
+                    height,
+                    warm,
+                    elapsed_ms,
+                },
+                Some(raw),
+            ) => RgbaImage::from_raw(width, height, raw).map(|img| (img, warm, elapsed_ms)),
+            _ => None,
+        }
+    }
+
+    pub fn revoke_at(path: &Path) -> io::Result<bool> {
+        clear_canvas();
+        match send_sync(path, &HudSessionRequest::Revoke, Duration::from_millis(800)) {
+            Ok((HudSessionResponse::Revoked, _)) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Ok(false)
+            }
+            Ok((other, _)) => Err(io::Error::other(format!(
+                "unexpected revoke reply: {other:?}"
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn register_canvas(status: &HudSessionStatus) {
+        #[cfg(target_os = "macos")]
+        crate::desktop::macos::set_resident_hud_canvas(status.pid, status.hud_window_ids[0]);
+        #[cfg(not(target_os = "macos"))]
+        let _ = status;
+    }
+
+    fn clear_canvas() {
+        #[cfg(target_os = "macos")]
+        crate::desktop::macos::clear_resident_hud_canvas();
+    }
+
+    /// Ensure the resident `hud-session` process is running and return its status.
+    /// Returns `None` when disabled (e.g. headless mode, tests without `DESKDIVE_HUD_SOCKET`,
+    /// or `DESKDIVE_DISABLE_HUD_SESSION=1`).
+    pub fn ensure_running() -> Option<HudSessionStatus> {
+        if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        if let Ok(status) = ping_at(&path) {
+            register_canvas(&status);
+            return Some(status);
+        }
+        // In test binaries, never spawn a real GUI subprocess unless an explicit socket is already serving.
+        if cfg!(test) {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["hud-session", "run"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid() is async-signal-safe and detaches the resident HUD host
+            // so it outlives short-lived MCP/CLI parents.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        cmd.spawn().ok()?;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if let Ok(status) = ping_at(&path) {
+                register_canvas(&status);
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
+    pub fn try_capture_default(
+        display_id: u32,
+        bounds: Rect,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<(RgbaImage, bool, u64)> {
+        if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        if !path.exists() {
+            return None;
+        }
+        capture_at(&path, display_id, bounds, target_size)
+    }
+
+    pub fn notify_activity_default(
+        active: bool,
+        action: Option<String>,
+    ) -> Option<HudSessionStatus> {
+        let path = default_socket_path().ok()?;
+        set_activity_at(&path, active, action).ok()
+    }
+
+    pub fn notify_agent_note_default(note: Option<phase2::AgentNote>) -> bool {
+        default_socket_path()
+            .ok()
+            .and_then(|p| set_agent_note_at(&p, note).ok())
+            .is_some()
+    }
+
+    pub fn revoke_default() -> io::Result<bool> {
+        let path = default_socket_path()?;
+        revoke_at(&path)
+    }
+
+    pub fn status_default() -> io::Result<Option<HudSessionStatus>> {
+        let path = default_socket_path()?;
+        match ping_at(&path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix_impl::*;
+
+#[cfg(not(unix))]
+mod fallback_impl {
+    use super::*;
+
+    pub fn ensure_running() -> Option<HudSessionStatus> {
+        None
+    }
+    pub fn try_capture_default(
+        _display_id: u32,
+        _bounds: Rect,
+        _target_size: Option<(u32, u32)>,
+    ) -> Option<(RgbaImage, bool, u64)> {
+        None
+    }
+    pub fn notify_activity_default(
+        _active: bool,
+        _action: Option<String>,
+    ) -> Option<HudSessionStatus> {
+        None
+    }
+    pub fn notify_agent_note_default(_note: Option<phase2::AgentNote>) -> bool {
+        false
+    }
+    pub fn revoke_default() -> io::Result<bool> {
+        Ok(false)
+    }
+    pub fn status_default() -> io::Result<Option<HudSessionStatus>> {
+        Ok(None)
+    }
+}
+
+#[cfg(not(unix))]
+pub use fallback_impl::*;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FakeHudHost {
+        statuses: StdMutex<Vec<String>>,
+        notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
+        dismissed: AtomicBool,
+        stream_stopped: AtomicBool,
+        captures: AtomicUsize,
+        window_ids: [u32; 3],
+    }
+
+    impl FakeHudHost {
+        fn new() -> Self {
+            Self {
+                statuses: StdMutex::new(Vec::new()),
+                notes: StdMutex::new(Vec::new()),
+                dismissed: AtomicBool::new(false),
+                stream_stopped: AtomicBool::new(false),
+                captures: AtomicUsize::new(0),
+                window_ids: [7001, 7002, 0],
+            }
+        }
+    }
+
+    impl HudSessionHost for FakeHudHost {
+        fn show_status(&self, text: String) {
+            self.statuses.lock().unwrap().push(text);
+        }
+        fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
+            self.notes.lock().unwrap().push(note);
+        }
+        fn dismiss(&self) {
+            self.dismissed.store(true, Ordering::SeqCst);
+        }
+        fn hud_window_ids(&self) -> [u32; 3] {
+            self.window_ids
+        }
+        fn capture(
+            &self,
+            _display_id: u32,
+            bounds: Rect,
+            target_size: Option<(u32, u32)>,
+        ) -> Result<(RgbaImage, bool), String> {
+            let n = self.captures.fetch_add(1, Ordering::SeqCst);
+            let (w, h) = target_size.unwrap_or((bounds.width, bounds.height));
+            let mut img = RgbaImage::new(w, h);
+            for p in img.pixels_mut() {
+                *p = image::Rgba([16, 185, 129, 255]);
+            }
+            Ok((img, n > 0))
+        }
+        fn stop_stream(&self) {
+            self.stream_stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn temp_sock(tag: &str) -> (PathBuf, PathBuf) {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = PathBuf::from(format!(
+            "/tmp/dd-hud-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        (dir, sock)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resident_hud_session_lifecycle_idle_readout_warm_capture_and_revoke() {
+        let (dir, sock) = temp_sock("lifecycle");
+        let host = Arc::new(FakeHudHost::new());
+        let (_revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
+
+        let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), revoke_rx));
+
+        // Wait until socket binds.
+        for _ in 0..40 {
+            if ping_at(&sock).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 1. Ping works and runtime.lock is never created or held.
+        let status = ping_at(&sock).expect("ping resident");
+        assert!(status.armed);
+        assert!(!status.active);
+        assert_eq!(status.hud_window_ids, [7001, 7002, 0]);
+        assert!(!dir.join("runtime.lock").exists());
+
+        // 2. Active -> Idle updates HUD status text with relative age.
+        let active = set_activity_at(&sock, true, Some("click".into())).expect("set active");
+        assert!(active.active);
+        let idle = set_activity_at(&sock, false, Some("click".into())).expect("set idle");
+        assert!(!idle.active);
+        assert_eq!(idle.last_action.as_deref(), Some("click"));
+
+        // Wait ~1.1s for the 1s idle ticker to advance the relative timestamp.
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        {
+            let statuses = host.statuses.lock().unwrap();
+            assert!(statuses.iter().any(|s| s == "Armed / Idle"));
+            assert!(statuses.iter().any(|s| s == "Working · click…"));
+            assert!(
+                statuses
+                    .iter()
+                    .any(|s| s.starts_with("Armed / Idle · Last: click · ")),
+                "expected idle last-action readout, got {statuses:?}"
+            );
+        }
+
+        // 3. Cold vs warm capture over Unix socket preserves pixels and reports warm=true on 2nd call.
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 24,
+        };
+        let (img1, warm1, _) = capture_at(&sock, 1, bounds, Some((16, 12))).expect("cold capture");
+        assert!(!warm1);
+        assert_eq!(img1.dimensions(), (16, 12));
+        assert_eq!(img1.get_pixel(0, 0).0, [16, 185, 129, 255]);
+
+        let (img2, warm2, _) = capture_at(&sock, 1, bounds, Some((16, 12))).expect("warm capture");
+        assert!(warm2);
+        assert_eq!(img2.dimensions(), (16, 12));
+
+        // 4. Revoke dismisses HUD, stops stream, removes socket, and exits server cleanly.
+        assert!(revoke_at(&sock).expect("revoke"));
+        server.await.expect("server join").expect("server ok");
+        assert!(host.dismissed.load(Ordering::SeqCst));
+        assert!(host.stream_stopped.load(Ordering::SeqCst));
+        assert!(!sock.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hud_stop_button_revokes_resident_session_and_dismisses_hud() {
+        let (dir, sock) = temp_sock("hud-stop");
+        let host = Arc::new(FakeHudHost::new());
+        let (revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
+
+        let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), revoke_rx));
+        for _ in 0..40 {
+            if ping_at(&sock).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Simulate user clicking Stop / Revoke on the persistent HUD.
+        let _ = revoke_tx.send(true);
+        server.await.expect("server join").expect("server ok");
+        assert!(host.dismissed.load(Ordering::SeqCst));
+        assert!(host.stream_stopped.load(Ordering::SeqCst));
+        assert!(!sock.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

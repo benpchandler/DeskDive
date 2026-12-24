@@ -21,7 +21,10 @@ pub(crate) mod protected;
 mod screen;
 pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
-pub(crate) use screen::{capture_capabilities, screens};
+pub(crate) use screen::{
+    capture_capabilities, capture_for_hud_session, clear_resident_hud_canvas,
+    current_hud_window_ids, screens, set_resident_hud_canvas, stop_resident_stream,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hud {
@@ -636,6 +639,13 @@ impl Driver for MacDesktop {
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         let current = self.screens.read().unwrap().clone();
+        if self.exclusions().is_empty()
+            && let Some(single) = current.iter().find(|s| s.pixels == bounds)
+            && let Some((img, _warm, _ms)) =
+                crate::hud_session::try_capture_default(single.id, bounds, None)
+        {
+            return Ok(img);
+        }
         screen::capture(&current, bounds)
     }
 
@@ -645,6 +655,13 @@ impl Driver for MacDesktop {
         target_size: (u32, u32),
     ) -> Result<RgbaImage, DesktopError> {
         let current = self.screens.read().unwrap().clone();
+        if self.exclusions().is_empty()
+            && let Some(single) = current.iter().find(|s| s.pixels == bounds)
+            && let Some((img, _warm, _ms)) =
+                crate::hud_session::try_capture_default(single.id, bounds, Some(target_size))
+        {
+            return Ok(img);
+        }
         screen::capture_scaled(&current, bounds, target_size)
     }
 

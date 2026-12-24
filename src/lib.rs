@@ -11,6 +11,7 @@ pub mod desktop;
 pub mod diagnostics;
 pub mod frame;
 pub mod host;
+pub mod hud_session;
 pub mod i18n;
 pub mod logging;
 pub mod mcp;

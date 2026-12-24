@@ -143,6 +143,8 @@ enum Command {
     #[allow(dead_code)]
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
+    SetStatusOverride(Option<Arc<str>>),
+    DismissLiveHud,
     EnsureVisible,
     Hide,
     Restore,
@@ -178,6 +180,36 @@ pub fn ensure_live_hud_visible() {
         && let Some(tx) = weak_tx.upgrade()
     {
         let _ = tx.send((Command::EnsureVisible, Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's status text (e.g. "Armed / Idle · Last: click · 4s ago")
+/// and ensure the HUD is mapped and visible.
+pub fn set_live_hud_status(status: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetStatusOverride(status.map(Arc::from)),
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Dismiss/unmap the live native Control HUD (used when Stop/Revoke ends a persistent session).
+pub fn dismiss_live_hud() {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::DismissLiveHud, Box::new(|_| {})));
         if let Some(wake) = wake {
             wake();
         }
@@ -622,6 +654,7 @@ struct Hud<S> {
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
     live_agent_note: Option<phase2::AgentNote>,
+    live_status_override: Option<Arc<str>>,
     canvas_agent_note: Option<phase2::AgentNote>,
     canvas_pause_annotate: phase2::PauseAnnotateSession,
     replay_visible: bool,
@@ -706,6 +739,7 @@ impl<S: Surfaces> Hud<S> {
             passive: None,
             canvas_presentation: HudPresentation::None,
             live_agent_note: None,
+            live_status_override: None,
             canvas_agent_note: None,
             canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
             replay_visible: false,
@@ -1079,6 +1113,20 @@ impl<S: Surfaces> Hud<S> {
                 };
                 self.present(scene, false)
             }
+            Command::SetStatusOverride(status) => {
+                self.live_status_override = status;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::DismissLiveHud => {
+                self.live_status_override = None;
+                self.live_agent_note = None;
+                self.scene = None;
+                self.set_mapped(false)
+            }
             Command::EnsureVisible => {
                 let scene = match self.scene.clone() {
                     Some(scene) => scene,
@@ -1369,8 +1417,9 @@ impl<S: Surfaces> Hud<S> {
             PillState::Running => self.context.notice,
             _ => None,
         };
+        let status_override = self.live_status_override.as_deref();
         let mut layout = |notice| {
-            PillLayout::layout(
+            PillLayout::layout_with_status(
                 scene,
                 dock,
                 options.clone(),
@@ -1378,6 +1427,7 @@ impl<S: Surfaces> Hud<S> {
                 &mut self.renderer.fonts,
                 self.windows.supports_confirmation(),
                 notice,
+                status_override,
             )
         };
         let face = layout(notice);

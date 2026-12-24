@@ -178,6 +178,42 @@ unsafe extern "C" {
         rgba_out: *mut u8,
         rgba_len: usize,
     ) -> i32;
+    fn dd_stream_stop();
+}
+
+static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+pub(crate) fn set_resident_hud_canvas(pid: u32, canvas_window_id: u32) {
+    if let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock() {
+        *slot = (pid != 0 && canvas_window_id != 0).then_some((pid, canvas_window_id));
+    }
+}
+
+pub(crate) fn clear_resident_hud_canvas() {
+    if let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock() {
+        *slot = None;
+    }
+}
+
+pub(crate) fn current_hud_window_ids() -> [u32; 3] {
+    HUD.lock()
+        .ok()
+        .and_then(|hud| hud.snapshot().map(|(ids, _)| ids))
+        .unwrap_or([0; 3])
+}
+
+pub(crate) fn stop_resident_stream() {
+    unsafe { dd_stream_stop() };
+}
+
+fn is_resident_hud_canvas(pid: i32, id: u32) -> bool {
+    pid > 0
+        && id != 0
+        && RESIDENT_HUD_CANVAS
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|(rpid, rid)| rpid == pid as u32 && rid == id)
 }
 
 use super::filter::{FilterCacheState, active_ids};
@@ -284,6 +320,75 @@ fn capture_inner(
         ));
     }
     Ok(frame)
+}
+
+/// Capture on behalf of a resident hud-session process, returning (image, warm_stream).
+/// Excludes this process's own HUD windows and reuses the resident ScreenCaptureKit stream
+/// when available, falling back to one-shot ScreenCaptureKit capture (and warming the stream).
+pub(crate) fn capture_for_hud_session(
+    display_id: u32,
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<(RgbaImage, bool), DesktopError> {
+    let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
+    check_access()?;
+    let displays = screens()?;
+    let before =
+        HUD.lock().unwrap().snapshot().ok_or_else(|| {
+            DesktopError::Backend("HUD window IDs unavailable for capture".into())
+        })?;
+    let (excluded, generation) = before;
+    let mut warm = false;
+    let frame = {
+        let single = displays
+            .iter()
+            .find(|s| s.id == display_id && s.pixels == bounds);
+        let fast = if unsafe { dd_has_screenshots() }
+            && let Some(single) = single
+        {
+            let (tw, th) = target_size
+                .filter(|&(w, h)| w > 0 && h > 0 && (w < bounds.width || h < bounds.height))
+                .unwrap_or((bounds.width, bounds.height));
+            let (ids, count) = active_ids(excluded);
+            let byte_len = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+            let mut buf = vec![0u8; byte_len];
+            let rc = unsafe {
+                dd_stream_try_capture(
+                    single.id,
+                    tw,
+                    th,
+                    ids.as_ptr(),
+                    count,
+                    generation,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            if rc == 0 {
+                RgbaImage::from_raw(tw, th, buf).inspect(|_| {
+                    warm = true;
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fast {
+            Some(img) => img,
+            None => capture_displays(&displays, bounds, target_size, excluded, generation)
+                .or_else(|error| {
+                    check_access()?;
+                    Err(error)
+                })?,
+        }
+    };
+    if !HUD.lock().unwrap().post_capture_covered(before) {
+        return Err(DesktopError::Backend(
+            "HUD windows changed during capture".into(),
+        ));
+    }
+    Ok((frame, warm))
 }
 
 fn capture_displays(
@@ -712,10 +817,10 @@ pub(super) fn front_window(
                         u32
                     );
                     let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
-                    if id == 0
-                        || pid as u32 != std::process::id()
-                        || HUD.lock().ok()?.snapshot()?.0[0] != id
-                    {
+                    let own_canvas = id != 0
+                        && pid as u32 == std::process::id()
+                        && HUD.lock().ok()?.snapshot()?.0[0] == id;
+                    if !own_canvas && !is_resident_hud_canvas(pid, id) {
                         // An opt-in allowlisted click-through overlay is skipped
                         // only when it covers a whole display.
                         if !allowlisted_overlay(*dict, screens, pid, id) {
@@ -736,12 +841,19 @@ pub(super) fn front_window(
             }
             let rect = window_rect(*dict)?;
             if !capture {
-                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
-                let front = msg!(workspace, c"frontmostApplication", objc::Id);
-                if msg!(front, c"processIdentifier", i32) != pid
-                    || anchor.is_some_and(|p| !rect.contains(&p))
-                {
-                    return None;
+                if let Some(p) = anchor {
+                    // For pointer actions, skip layer-0 windows that do not cover the
+                    // target point so clicks/scrolls on visible non-frontmost windows
+                    // or main windows beneath smaller auxiliary windows still resolve.
+                    if !rect.contains(&p) {
+                        continue;
+                    }
+                } else {
+                    let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+                    let front = msg!(workspace, c"frontmostApplication", objc::Id);
+                    if msg!(front, c"processIdentifier", i32) != pid {
+                        return None;
+                    }
                 }
             }
             let string = |key| {
@@ -801,9 +913,16 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         }
         None => None,
     };
-    let Some((window, identity)) = front_window(&displays, driver.exclusions(), point, false)
+    let Some((window, foreground)) = front_window(&displays, driver.exclusions(), None, false)
     else {
         return CheckResult::Unavailable;
+    };
+    let hit = match point {
+        Some(p) => match front_window(&displays, driver.exclusions(), Some(p), false) {
+            Some((_, identity)) => Some(identity),
+            None => return CheckResult::Unavailable,
+        },
+        None => None,
     };
     let binding = driver.binding();
     let live = SurfaceEvidence {
@@ -811,18 +930,68 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         topology_revision: target.evidence.topology_revision,
         layout_revision: target.evidence.layout_revision,
         source_revision: driver.source_revision(pin.observation_id),
-        foreground: Some(identity.clone()),
+        foreground: Some(foreground),
         geometry: window.bounds.map(|outer_bounds| WindowGeometry {
             outer_bounds,
             visible_frame_bounds: None,
         }),
-        hit: point.map(|_| identity),
+        hit,
     };
     let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
         anchor,
         region: None,
     });
     target.check(binding.kind, None, &live, sampled.as_ref())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct MockWin {
+    layer: i32,
+    pid: i32,
+    id: u32,
+    rect: CGRect,
+}
+
+#[cfg(test)]
+fn select_window_for_test(
+    windows: &[MockWin],
+    frontmost_pid: i32,
+    self_pid: u32,
+    self_canvas_id: u32,
+    resident_canvas: Option<(u32, u32)>,
+    anchor: Option<CGPoint>,
+) -> Option<u32> {
+    for w in windows {
+        if w.layer != 0 {
+            if let Some(p) = anchor
+                && w.rect.contains(&p)
+            {
+                let own_canvas = w.id != 0 && w.pid as u32 == self_pid && self_canvas_id == w.id;
+                let resident =
+                    w.pid > 0 && w.id != 0 && resident_canvas == Some((w.pid as u32, w.id));
+                if !own_canvas && !resident {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if w.pid <= 0 || w.id == 0 {
+            return None;
+        }
+        if let Some(p) = anchor {
+            if !w.rect.contains(&p) {
+                continue;
+            }
+            return Some(w.id);
+        } else {
+            if w.pid != frontmost_pid {
+                return None;
+            }
+            return Some(w.id);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1511,5 +1680,100 @@ mod tests {
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
         }
+    }
+
+    #[test]
+    fn pointer_hit_skips_non_covering_layer0_and_resident_canvas_but_blocks_occluders() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let full = rect(0., 0., 1800., 1169.);
+        let claude_main = rect(0., 40., 900., 1000.);
+        let claude_modal = rect(200., 120., 500., 300.);
+        let terminal = rect(920., 40., 860., 1000.);
+        let resident_pill = rect(1450., 20., 320., 44.);
+
+        let windows = [
+            MockWin {
+                layer: 25,
+                pid: 700,
+                id: 7001,
+                rect: full,
+            },
+            MockWin {
+                layer: 25,
+                pid: 700,
+                id: 7002,
+                rect: resident_pill,
+            },
+            MockWin {
+                layer: 0,
+                pid: 200,
+                id: 2001,
+                rect: terminal,
+            },
+            MockWin {
+                layer: 0,
+                pid: 100,
+                id: 1002,
+                rect: claude_modal,
+            },
+            MockWin {
+                layer: 0,
+                pid: 100,
+                id: 1001,
+                rect: claude_main,
+            },
+        ];
+
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                200,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(100., 600.))
+            ),
+            Some(1001)
+        );
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                100,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(300., 200.))
+            ),
+            Some(1002)
+        );
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                200,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(1500., 35.))
+            ),
+            None
+        );
+        assert_eq!(
+            select_window_for_test(&windows, 200, 999, 0, Some((700, 7001)), None),
+            Some(2001)
+        );
+        assert_eq!(
+            select_window_for_test(&windows, 100, 999, 0, Some((700, 7001)), None),
+            None
+        );
+    }
+
+    #[test]
+    fn resident_hud_canvas_registration_matches_and_clears() {
+        set_resident_hud_canvas(4242, 9001);
+        assert!(is_resident_hud_canvas(4242, 9001));
+        assert!(!is_resident_hud_canvas(4242, 9002));
+        assert!(!is_resident_hud_canvas(4243, 9001));
+        clear_resident_hud_canvas();
+        assert!(!is_resident_hud_canvas(4242, 9001));
     }
 }
