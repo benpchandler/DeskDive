@@ -169,6 +169,9 @@ pub enum Command {
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
+        /// Optional script or notes file to load into the floating Teleprompter panel.
+        #[arg(long, value_name = "FILE")]
+        teleprompter: Option<PathBuf>,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]

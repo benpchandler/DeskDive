@@ -148,6 +148,9 @@ pub(super) struct Owner {
     pub(super) drawer_expanded: bool,
     pub(super) action_readout: Option<Arc<str>>,
     pub(super) last_completed_action: Option<Arc<str>>,
+    pub(super) pause_annotate: crate::overlay::phase2::PauseAnnotateSession,
+    pub(super) agent_notes: crate::overlay::phase2::AgentNoteStore,
+    pub(super) teleprompter: crate::overlay::phase2::TeleprompterState,
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
@@ -345,6 +348,9 @@ impl Owner {
             drawer_expanded: false,
             action_readout: None,
             last_completed_action: None,
+            pause_annotate: crate::overlay::phase2::PauseAnnotateSession::default(),
+            agent_notes: crate::overlay::phase2::AgentNoteStore::new(),
+            teleprompter: crate::overlay::phase2::TeleprompterState::new(),
             has_partial: false,
             review_observation: None,
             instant_turn: false,
@@ -973,30 +979,66 @@ impl Owner {
                 }
             }
             OverlayEvent::PauseAndAnnotateClicked => {
-                // Phase 2 hook: pause automation now; Phase 2 will attach the
-                // warm-amber selection box and editable You · Note bubble.
                 if self.status.state != Terminated {
                     let _ = self.pause_for(PauseCause::Operator).await;
                 }
-                tracing::info!(
-                    target: "deskdive::control",
-                    "Pause & Annotate triggered (Phase 2 annotation overlay hook)"
-                );
+                self.pause_annotate.enter();
+                let _ = self.present().await;
+            }
+            OverlayEvent::AnnotationSubmitted(payload) => {
+                self.pause_annotate.cancel();
+                let message = payload.to_agent_message();
+                if let Err(error) = self.resume().await {
+                    self.report_error(error);
+                } else if self.remote.edit_destination
+                    == crate::host::CommandDestination::LocalBrain
+                {
+                    self.command(CommandOrigin::LocalText, message, None).await;
+                } else if let Err(error) = self
+                    .remote
+                    .registry
+                    .handoff(self.remote.edit_destination, message)
+                {
+                    self.report_error(error);
+                }
+            }
+            OverlayEvent::AnnotationCancelled => {
+                // Exit annotation capture mode while preserving Paused state.
+                self.pause_annotate.cancel();
+                let _ = self.present().await;
+            }
+            OverlayEvent::TeleprompterToggle => {
+                if self.teleprompter.visible {
+                    self.teleprompter.hide();
+                } else {
+                    self.teleprompter.show();
+                }
+                crate::overlay::sync_teleprompter_panel(&self.teleprompter);
+            }
+            OverlayEvent::TeleprompterLoadFile(path) => {
+                if let Err(err) = self.teleprompter.load_file(&path) {
+                    tracing::warn!(target: "deskdive::control", %err, "Failed to load teleprompter file");
+                } else {
+                    crate::overlay::sync_teleprompter_panel(&self.teleprompter);
+                }
+            }
+            OverlayEvent::TeleprompterLoadText { title, content } => {
+                self.teleprompter.load_text(title, &content);
+                crate::overlay::sync_teleprompter_panel(&self.teleprompter);
             }
             OverlayEvent::ToggleDrawerClicked => {
                 self.drawer_expanded = !self.drawer_expanded;
                 let _ = self.present().await;
             }
             OverlayEvent::VoiceToggleClicked => {
-                if self.speech.is_some() {
+                let outcome = if self.speech.is_some() {
                     self.muted = !self.muted;
                     self.refresh_local_panel();
+                    crate::overlay::phase2::VoiceToggleOutcome::ActiveMuted(self.muted)
                 } else {
-                    tracing::info!(
-                        target: "deskdive::control",
-                        "Voice toggle clicked (Phase 2 voice provider hook)"
-                    );
-                }
+                    crate::overlay::phase2::VoiceToggleOutcome::ProviderUnavailable
+                };
+                tracing::info!(target: "deskdive::control", ?outcome, "Voice toggle handled");
                 let _ = self.present().await;
             }
             OverlayEvent::QueueTaskSubmitted(text) => {
@@ -1129,6 +1171,8 @@ impl Owner {
             last_completed_action: self.last_completed_action.clone(),
             queued_tasks: self.task_queue.list(),
             drawer_expanded: self.drawer_expanded,
+            pause_annotate: self.pause_annotate.clone(),
+            agent_note: self.agent_notes.active().cloned(),
             ..Default::default()
         }
     }

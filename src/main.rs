@@ -1349,7 +1349,19 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
         match command {
-            Command::Run { prompt, .. } => {
+            Command::Run {
+                prompt,
+                teleprompter,
+                ..
+            } => {
+                if let Some(path) = teleprompter {
+                    let mut tp = deskdive::overlay::phase2::TeleprompterState::new();
+                    if let Err(err) = tp.load_file(&path) {
+                        eprintln!("Could not load teleprompter file {}: {err}", path.display());
+                    } else {
+                        deskdive::overlay::sync_teleprompter_panel(&tp);
+                    }
+                }
                 interactive::run(host.unwrap().control(), prompt, hud_locale).await?;
             }
             Command::Bench { output, .. } => {

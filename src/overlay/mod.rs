@@ -16,6 +16,7 @@ mod layout;
 mod macos;
 mod native;
 pub mod panel;
+pub mod phase2;
 mod render;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub(crate) mod wayland;
@@ -228,6 +229,10 @@ pub struct HudContext {
     pub queued_tasks: Vec<hud_control::QueuedTask>,
     /// Whether State 05 (Expanded Drawer + Task Queue) is currently expanded.
     pub drawer_expanded: bool,
+    /// Active Pause & Annotate capture session (warm-amber border, drag rect, You · Note bubble).
+    pub pause_annotate: phase2::PauseAnnotateSession,
+    /// Currently visible Synchronized Agent On-Screen Note.
+    pub agent_note: Option<phase2::AgentNote>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -998,6 +1003,56 @@ pub enum OverlayEvent {
     QueueTaskSubmitted(String),
     /// Removes a queued task by ID from the FIFO TaskQueue in the State 05 drawer.
     QueueTaskRemoved(u64),
+    /// Phase 2: user clicked "Send & Resume" in Pause & Annotate with { rect, note }.
+    AnnotationSubmitted(phase2::AnnotationPayload),
+    /// Phase 2: user pressed Cancel / Esc in Pause & Annotate (keeps session paused).
+    AnnotationCancelled,
+    /// Phase 2: toggle floating Teleprompter NSPanel visibility.
+    TeleprompterToggle,
+    /// Phase 2: load a local script/notes file into the floating Teleprompter NSPanel.
+    TeleprompterLoadFile(std::path::PathBuf),
+    /// Phase 2: load inline text into the floating Teleprompter NSPanel.
+    TeleprompterLoadText {
+        title: String,
+        content: String,
+    },
+}
+
+/// Safe Rust bridge to the native macOS floating Teleprompter NSPanel (excluded from ScreenCaptureKit).
+pub fn sync_teleprompter_panel(state: &phase2::TeleprompterState) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn deskdive_teleprompter_show_text(
+                title_utf8: *const std::ffi::c_char,
+                body_utf8: *const std::ffi::c_char,
+            );
+            fn deskdive_teleprompter_set_playing(playing: bool);
+            fn deskdive_teleprompter_set_speed(speed: f64);
+            fn deskdive_teleprompter_set_font_size(pt: f64);
+            fn deskdive_teleprompter_hide();
+        }
+        unsafe {
+            if !state.visible {
+                deskdive_teleprompter_hide();
+                return;
+            }
+            if let (Ok(title), Ok(body)) = (
+                CString::new(state.source_name.as_str()),
+                CString::new(state.full_text()),
+            ) {
+                deskdive_teleprompter_show_text(title.as_ptr(), body.as_ptr());
+                deskdive_teleprompter_set_speed(f64::from(state.speed));
+                deskdive_teleprompter_set_font_size(f64::from(state.font_size_pt));
+                deskdive_teleprompter_set_playing(state.playing);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+    }
 }
 
 #[derive(Debug, Error)]

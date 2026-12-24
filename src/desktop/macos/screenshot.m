@@ -23,6 +23,7 @@ typedef struct {
 } DDFilterKey;
 extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
 extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
+extern uint32_t deskdive_teleprompter_active_window_id(void);
 extern bool dd_hud_filter_current(DDFilterKey key);
 
 @interface DDFilterEntry : NSObject {
@@ -205,22 +206,27 @@ bool dd_has_screenshots(void) {
 
 NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
                                              DDFilterKey *key, size_t count) {
-    if (!count) return @[];
+    uint32_t teleprompter_id = deskdive_teleprompter_active_window_id();
+    if (!count && !teleprompter_id) return @[];
 
     SCWindow *found[3] = {nil};
+    SCWindow *teleprompter_window = nil;
     size_t remaining = count;
     for (SCWindow *window in content.windows) {
         uint32_t id = window.windowID;
+        if (teleprompter_id && !teleprompter_window && id == teleprompter_id) {
+            teleprompter_window = window;
+        }
         for (size_t i = 0; i < count; ++i) {
             if (!found[i] && key->ids[i] == id) {
                 found[i] = window;
                 --remaining;
             }
         }
-        if (!remaining) break;
+        if (!remaining && (!teleprompter_id || teleprompter_window)) break;
     }
 
-    NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:count - remaining];
+    NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:count - remaining + 1];
     for (size_t i = 0; i < count; ++i) {
         if (found[i]) {
             [matches addObject:found[i]];
@@ -229,6 +235,9 @@ NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
         } else {
             return nil;
         }
+    }
+    if (teleprompter_window) {
+        [matches addObject:teleprompter_window];
     }
     return matches;
 }

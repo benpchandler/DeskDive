@@ -15,7 +15,10 @@ const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
 const EMERALD: Color = Color::rgb(0x10, 0xB9, 0x81);
+const ANNOTATE_AMBER: Color = Color::rgb(0xF5, 0x9E, 0x0B);
 const PURE_WHITE: Color = Color::rgb(255, 255, 255);
+const NOTE_BG: Color = Color::rgba(255, 255, 255, 242);
+const NOTE_INK: Color = Color::rgb(26, 26, 26);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
 const DARK: Color = Color::rgba(20, 21, 24, 250);
@@ -1537,6 +1540,200 @@ impl Renderer {
             self.clip_outputs(marks.pixels, workspace, &marks.damage);
         }
         marks.damage
+    }
+
+    /// Render the Phase 2 Pause & Annotate overlay (warm-amber screen-edge border,
+    /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
+    #[allow(dead_code)]
+    pub(crate) fn render_pause_annotate(
+        &mut self,
+        pixels: &mut Pixmap,
+        session: &phase2::PauseAnnotateSession,
+        workspace: Rect,
+        scale: f32,
+    ) {
+        if !session.is_active() {
+            return;
+        }
+        let local_ws = Rect {
+            x: 0,
+            y: 0,
+            width: workspace.width,
+            height: workspace.height,
+        };
+        // Subtle 2px warm-amber screen-edge border indicating annotation capture mode.
+        if let Some(edge) = rounded(inset(local_ws, 1, 1), 2.0 * scale) {
+            stroke(pixels, &edge, alpha(ANNOTATE_AMBER, 0.75), 2.0 * scale);
+        }
+        if let Some(sel) = session.current_selection(workspace) {
+            let local_sel = Rect {
+                x: sel.x.saturating_sub(workspace.x),
+                y: sel.y.saturating_sub(workspace.y),
+                width: sel.width,
+                height: sel.height,
+            };
+            if let Some(path) = rounded(local_sel, 6.0 * scale) {
+                fill(pixels, &path, alpha(ANNOTATE_AMBER, 0.08));
+                stroke(pixels, &path, ANNOTATE_AMBER, 2.0 * scale);
+            }
+            // Crisp corner handles on the selection rectangle.
+            let r = 3.5 * scale;
+            let corners = [
+                (local_sel.x as f32, local_sel.y as f32),
+                (
+                    (local_sel.x + local_sel.width as i32) as f32,
+                    local_sel.y as f32,
+                ),
+                (
+                    local_sel.x as f32,
+                    (local_sel.y + local_sel.height as i32) as f32,
+                ),
+                (
+                    (local_sel.x + local_sel.width as i32) as f32,
+                    (local_sel.y + local_sel.height as i32) as f32,
+                ),
+            ];
+            for (cx, cy) in corners {
+                if let Some(handle) = PathBuilder::from_circle(cx, cy, r) {
+                    fill(pixels, &handle, PURE_WHITE);
+                    stroke(pixels, &handle, ANNOTATE_AMBER, 1.5 * scale);
+                }
+            }
+            if let phase2::PauseAnnotateSession::Composing { note, .. } = session {
+                let card_w = (320.0 * scale).round() as u32;
+                let card_h = (84.0 * scale).round() as u32;
+                let bubble =
+                    phase2::clamped_callout_rect(Some(local_sel), local_ws, card_w, card_h, scale);
+                if let Some(card_path) = rounded(bubble, 12.0 * scale) {
+                    fill(pixels, &card_path, NOTE_BG);
+                    stroke(pixels, &card_path, alpha(ANNOTATE_AMBER, 0.45), 1.2 * scale);
+                }
+                let header = Rect {
+                    x: bubble.x + (12.0 * scale).round() as i32,
+                    y: bubble.y + (8.0 * scale).round() as i32,
+                    width: bubble.width.saturating_sub((24.0 * scale).round() as u32),
+                    height: (18.0 * scale).round() as u32,
+                };
+                self.text(
+                    pixels,
+                    header,
+                    "● You · Note",
+                    ANNOTATE_AMBER,
+                    (11.5 * scale, Weight::SEMIBOLD, Align::Left),
+                    false,
+                );
+                let body_rect = Rect {
+                    x: header.x,
+                    y: header.y + header.height as i32 + (4.0 * scale).round() as i32,
+                    width: header.width,
+                    height: bubble.height.saturating_sub((36.0 * scale).round() as u32),
+                };
+                let body_text = if note.trim().is_empty() {
+                    "Type a note for DeskDive…"
+                } else {
+                    note.as_str()
+                };
+                self.text(
+                    pixels,
+                    body_rect,
+                    body_text,
+                    NOTE_INK,
+                    (12.5 * scale, Weight::NORMAL, Align::Left),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Render a Phase 2 Synchronized Agent On-Screen Note card with optional
+    /// orthogonal emerald leader line and viewport clamping.
+    #[allow(dead_code)]
+    pub(crate) fn render_agent_note(
+        &mut self,
+        pixels: &mut Pixmap,
+        note: &phase2::AgentNote,
+        workspace: Rect,
+        scale: f32,
+    ) {
+        let local_ws = Rect {
+            x: 0,
+            y: 0,
+            width: workspace.width,
+            height: workspace.height,
+        };
+        let local_anchor = note.anchor.map(|a| Rect {
+            x: a.x.saturating_sub(workspace.x),
+            y: a.y.saturating_sub(workspace.y),
+            width: a.width,
+            height: a.height,
+        });
+        let card_w = (310.0 * scale).round() as u32;
+        let card_h = (92.0 * scale).round() as u32;
+        let card = phase2::clamped_callout_rect(local_anchor, local_ws, card_w, card_h, scale);
+
+        if let Some(anchor) = local_anchor {
+            let start = (
+                (anchor.x + anchor.width as i32) as f32,
+                anchor.y as f32 + anchor.height as f32 * 0.5,
+            );
+            let elbow = (card.x as f32 - 10.0 * scale, start.1);
+            let end = (card.x as f32, card.y as f32 + card.height as f32 * 0.5);
+            if let Some(seg1) = line_path(start, elbow) {
+                stroke(pixels, &seg1, alpha(EMERALD, 0.7), 1.2 * scale);
+            }
+            if let Some(seg2) = line_path(elbow, (elbow.0, end.1)) {
+                stroke(pixels, &seg2, alpha(EMERALD, 0.7), 1.2 * scale);
+            }
+            if let Some(seg3) = line_path((elbow.0, end.1), end) {
+                stroke(pixels, &seg3, alpha(EMERALD, 0.7), 1.2 * scale);
+            }
+        }
+
+        if let Some(card_path) = rounded(card, 12.0 * scale) {
+            fill(pixels, &card_path, NOTE_BG);
+            stroke(pixels, &card_path, alpha(EMERALD, 0.35), 1.2 * scale);
+        }
+        let accent_bar = Rect {
+            x: card.x + 1,
+            y: card.y + (8.0 * scale).round() as i32,
+            width: (3.0 * scale).round().max(2.0) as u32,
+            height: card.height.saturating_sub((16.0 * scale).round() as u32),
+        };
+        if let Some(bar_path) = rounded(accent_bar, 2.0 * scale) {
+            fill(pixels, &bar_path, EMERALD);
+        }
+        let header_text = match note.step_label.as_deref() {
+            Some(step) => format!("● Agent note · {step}"),
+            None => "● Agent note".to_owned(),
+        };
+        let header = Rect {
+            x: card.x + (14.0 * scale).round() as i32,
+            y: card.y + (10.0 * scale).round() as i32,
+            width: card.width.saturating_sub((26.0 * scale).round() as u32),
+            height: (18.0 * scale).round() as u32,
+        };
+        self.text(
+            pixels,
+            header,
+            &header_text,
+            EMERALD,
+            (11.5 * scale, Weight::SEMIBOLD, Align::Left),
+            false,
+        );
+        let body = Rect {
+            x: header.x,
+            y: header.y + header.height as i32 + (4.0 * scale).round() as i32,
+            width: header.width,
+            height: card.height.saturating_sub((40.0 * scale).round() as u32),
+        };
+        self.text(
+            pixels,
+            body,
+            &note.body,
+            NOTE_INK,
+            (12.5 * scale, Weight::NORMAL, Align::Left),
+            false,
+        );
     }
 }
 

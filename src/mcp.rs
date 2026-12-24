@@ -554,6 +554,22 @@ fn tools() -> Value {
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
+        {"name":"overlay_agent_note","description":"Post, update, or dismiss a synchronized agent on-screen note (excluded from screenshots).","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["post","update","dismiss"]},
+                "step_label":{"type":"string"},
+                "body":{"type":"string"},
+                "anchor":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}
+            },"required":["action"],"additionalProperties":false}},
+        {"name":"overlay_teleprompter","description":"Control the floating capture-excluded macOS Teleprompter panel (load text/file, play/pause, speed, font size, hide/show).","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["load_text","load_file","play","pause","toggle_play","set_speed","set_font_size","show","hide"]},
+                "title":{"type":"string"},
+                "content":{"type":"string"},
+                "path":{"type":"string"},
+                "speed":{"type":"number","minimum":0.5,"maximum":2.5},
+                "font_size_pt":{"type":"number","minimum":12.0,"maximum":28.0}
+            },"required":["action"],"additionalProperties":false}},
         {"name":"session_status","description":"Read session state, look up a result, or take a HUD command addressed to this client.","inputSchema":{
             "type":"object","properties":{
                 "get_result":id,
@@ -563,6 +579,91 @@ fn tools() -> Value {
         {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ])
+}
+
+static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::phase2::AgentNoteStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::AgentNoteStore::new()));
+static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::phase2::TeleprompterState>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::TeleprompterState::new()));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpAgentNoteArgs {
+    action: String,
+    step_label: Option<String>,
+    body: Option<String>,
+    anchor: Option<Rect>,
+}
+
+fn handle_mcp_agent_note(args: Value) -> Result<Value, Value> {
+    let req: McpAgentNoteArgs = params(args)?;
+    let mut store = MCP_AGENT_NOTES.lock().unwrap();
+    let note = match req.action.as_str() {
+        "post" => store.post(req.step_label, req.body.unwrap_or_default(), req.anchor),
+        "update" => store.update(req.step_label, req.body.unwrap_or_default(), req.anchor),
+        "dismiss" => {
+            store.dismiss();
+            None
+        }
+        _ => return Err(error(-32602, "Invalid overlay_agent_note action")),
+    };
+    Ok(tool_result(json!({ "active_note": note }), false))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpTeleprompterArgs {
+    action: String,
+    title: Option<String>,
+    content: Option<String>,
+    path: Option<String>,
+    speed: Option<f32>,
+    font_size_pt: Option<f32>,
+}
+
+fn handle_mcp_teleprompter(args: Value) -> Result<Value, Value> {
+    let req: McpTeleprompterArgs = params(args)?;
+    let mut tp = MCP_TELEPROMPTER.lock().unwrap();
+    match req.action.as_str() {
+        "load_text" => {
+            tp.load_text(
+                req.title.unwrap_or_else(|| "notes.md".into()),
+                req.content.as_deref().unwrap_or_default(),
+            );
+        }
+        "load_file" => {
+            let path = req
+                .path
+                .as_deref()
+                .ok_or_else(|| error(-32602, "Missing path"))?;
+            tp.load_file(std::path::Path::new(path))
+                .map_err(|e| error(-32000, format!("Failed to load file: {e}")))?;
+        }
+        "play" => {
+            tp.playing = !tp.lines.is_empty();
+        }
+        "pause" => {
+            tp.playing = false;
+        }
+        "toggle_play" => {
+            tp.toggle_play();
+        }
+        "set_speed" => {
+            if let Some(s) = req.speed {
+                tp.set_speed(s);
+            }
+        }
+        "set_font_size" => {
+            if let Some(pt) = req.font_size_pt {
+                tp.set_font_size(pt);
+            }
+        }
+        "show" => tp.show(),
+        "hide" => tp.hide(),
+        _ => return Err(error(-32602, "Invalid overlay_teleprompter action")),
+    }
+    crate::overlay::sync_teleprompter_panel(&tp);
+    Ok(tool_result(json!({ "teleprompter": &*tp }), false))
 }
 
 #[derive(Deserialize)]
@@ -809,6 +910,8 @@ impl Dispatcher<'_> {
             "desktop_observe" => self.observe(capture_params(args)?).await,
             "desktop_act" => self.act(params(args)?).await,
             "overlay_annotate" => self.annotate(params(args)?).await,
+            "overlay_agent_note" => handle_mcp_agent_note(args),
+            "overlay_teleprompter" => handle_mcp_teleprompter(args),
             _ => Err(error(-32602, "Unknown tool")),
         }
     }
