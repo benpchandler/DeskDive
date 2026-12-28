@@ -96,6 +96,13 @@ impl HostKind {
                 home.as_deref(),
             );
         }
+        if self == HostKind::OpenCode {
+            return super::opencode_config_path(
+                host_config,
+                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                home.as_deref(),
+            );
+        }
         if let Some(path) = host_config {
             return Ok(path.to_owned());
         }

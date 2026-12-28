@@ -76,9 +76,15 @@ On Linux, `Input injection` reports the raw backend capability. Check `Supervise
 
 The report separates reachability, HTTP or realtime authentication, catalog availability and model capability. A catalog listing shows that the provider advertises the model. Realtime session acceptance requires a protocol acknowledgement. JSON uses stable English names including `realtime_auth`.
 
+### Linked host config files
+
+If a host config path is a symbolic link or, on Unix, a hard-linked file, `connect` and `disconnect` return exit code 3 without replacing it. Pass the unique target file with `--host-config`. Operations that need no change still report their usual result.
+
 ### Host config BOM handling (`deskdive connect`)
 
 `deskdive connect` uses a compiled descriptor table covering standard JSON hosts, GitHub Copilot CLI JSON, OpenCode JSON, and Codex TOML. When Windows PowerShell or other editors write JSON configuration files with a leading UTF-8 BOM (`EF BB BF`), DeskDive parses the file cleanly, updates only its own entry via atomic replacement, and preserves the original BOM header on disk.
+
+> **OpenCode**: `connect opencode` and `disconnect opencode` use `$XDG_CONFIG_HOME/opencode/opencode.json` when `XDG_CONFIG_HOME` is an absolute path. An unset or empty value uses `~/.config/opencode/opencode.json`. Relative values are rejected. Use `--host-config <PATH>` to select a specific file, including a registration left in the default location by an older release.
 
 > **GitHub Copilot CLI**: `deskdive connect github-copilot` (alias `copilot`) writes `mcpServers.deskdive` as `{"type":"local","command":"<absolute path>","args":["mcp"],"tools":["*"]}` to the user-level `~/.copilot/mcp-config.json`. If `COPILOT_HOME` is set it must be an absolute directory (blank is treated as unset, relative paths are rejected) and the file moves to `$COPILOT_HOME/mcp-config.json`. `--host-config <PATH>` overrides both. `deskdive disconnect github-copilot` removes only that exact entry; a customized `tools`, `env`, or `args` is left untouched. VS Code workspace config (`.vscode/mcp.json`) is not covered.
 

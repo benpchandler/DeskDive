@@ -83,6 +83,8 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
             ConnectOutcome::AlreadyDisconnected
         });
     };
+    // Atomic replacement would detach a symlink or split extra hard links.
+    reject_replaceable_host_config(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -142,6 +144,57 @@ fn is_managed_copilot(entry: &Value) -> bool {
             && obj.get("args") == Some(&json!(["mcp"]))
             && obj.get("tools") == Some(&json!(["*"]))
     })
+}
+
+fn reject_replaceable_host_config(path: &Path) -> io::Result<()> {
+    match crate::private_fs::reject_link(path) {
+        Ok(None) => Ok(()),
+        Ok(Some(meta)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Host config is hard-linked; pass a unique file path",
+                    ));
+                }
+            }
+            let _ = meta;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Host config is a symbolic link; pass --host-config with the target file",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Precedence: explicit host config, then an absolute `XDG_CONFIG_HOME`
+/// (blank counts as unset), then `~/.config/opencode/opencode.json`.
+fn opencode_config_path(
+    host_config: Option<&Path>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> io::Result<std::path::PathBuf> {
+    if let Some(p) = host_config {
+        return Ok(p.to_owned());
+    }
+    if let Some(root) = xdg_config_home.filter(|p| !p.is_empty()) {
+        let root = Path::new(root);
+        return if root.is_absolute() {
+            Ok(root.join("opencode/opencode.json"))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "XDG_CONFIG_HOME must be an absolute path",
+            ))
+        };
+    }
+    Ok(home
+        .ok_or_else(|| io::Error::other("home directory unavailable"))?
+        .join(".config/opencode/opencode.json"))
 }
 
 /// Precedence: explicit host config, then an absolute `COPILOT_HOME`

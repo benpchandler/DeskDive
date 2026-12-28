@@ -4219,6 +4219,7 @@ fn management(home: &std::path::Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
+        .env_remove("XDG_CONFIG_HOME")
         .args(args)
         .arg("--json");
     cmd
@@ -5292,6 +5293,53 @@ fn copilot_entry_of(path: &std::path::Path) -> serde_json::Value {
 
 fn is_empty_dir(path: &std::path::Path) -> bool {
     std::fs::read_dir(path).unwrap().next().is_none()
+}
+
+#[test]
+fn opencode_uses_the_xdg_config_directory_without_touching_the_default_registration() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("other config");
+    let file = xdg.join("opencode/opencode.json");
+    let default = home.path().join(".config/opencode/opencode.json");
+    let run = |args: &[&str], root: &std::path::Path, expected| {
+        let out = management(home.path(), args)
+            .current_dir(cwd.path())
+            .env("XDG_CONFIG_HOME", root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    };
+    run(&["connect", "opencode"], std::path::Path::new(""), 0);
+    let original = std::fs::read(&default).unwrap();
+    run(&["connect", "opencode"], &xdg, 0);
+    let written = std::fs::read(&file).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(config["mcp"]["servers"]["deskdive"]["type"], "local");
+    run(&["connect", "opencode"], &xdg, 0);
+    assert_eq!(std::fs::read(&file).unwrap(), written);
+    for root in ["relative", " "] {
+        for verb in ["connect", "disconnect"] {
+            run(&[verb, "opencode"], std::path::Path::new(root), 3);
+        }
+    }
+    run(&["disconnect", "opencode"], &xdg, 0);
+    let cleared: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(cleared["mcp"]["servers"]["deskdive"].is_null());
+    assert_eq!(std::fs::read(&default).unwrap(), original);
+    assert!(is_empty_dir(cwd.path()));
+    run(
+        &[
+            "disconnect",
+            "opencode",
+            "--host-config",
+            default.to_str().unwrap(),
+        ],
+        std::path::Path::new("relative"),
+        0,
+    );
+    assert_ne!(std::fs::read(default).unwrap(), original);
 }
 
 #[test]

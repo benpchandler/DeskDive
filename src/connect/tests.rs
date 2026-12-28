@@ -103,6 +103,58 @@ fn opencode_disconnect_owns_legacy_and_pooled_entries_but_preserves_local_option
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn host_edits_preserve_config_symlinks_and_allow_explicit_targets() {
+    use clap::ValueEnum;
+
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.json");
+    let target = dir.path().join("dotfile.json");
+    let exe = env::current_exe().unwrap();
+    std::os::unix::fs::symlink("dotfile.json", &link).unwrap();
+
+    for &host in HostKind::value_variants() {
+        let empty = if host == HostKind::Codex { "" } else { "{}\n" };
+        let add = || connect(host, &exe, Some(&link));
+        assert_eq!(add().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(link.is_symlink() && !target.exists());
+
+        fs::write(&target, empty).unwrap();
+        assert_eq!(add().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&target).unwrap(), empty);
+        assert_eq!(disconnect(host, Some(&link)).unwrap(), AlreadyDisconnected);
+
+        assert_eq!(connect(host, &exe, Some(&target)).unwrap(), Added);
+        let registered = fs::read(&target).unwrap();
+        assert_eq!(add().unwrap(), AlreadyConnected);
+        let err = disconnect(host, Some(&link)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target).unwrap(), registered);
+        assert_eq!(disconnect(host, Some(&target)).unwrap(), Removed);
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            std::path::Path::new("dotfile.json")
+        );
+        fs::remove_file(&target).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_edits_refuse_hard_linked_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let alias = dir.path().join("alias.json");
+    let exe = env::current_exe().unwrap();
+    fs::write(&path, "{}\n").unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    let err = connect(HostKind::ClaudeCode, &exe, Some(&path)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}\n");
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "{}\n");
+}
+
 #[test]
 fn malformed_json_after_bom_reports_the_syntax_error_without_writing() {
     let dir = tempfile::tempdir().unwrap();
@@ -298,6 +350,35 @@ fn copilot_path_precedence_and_defaults() {
     for blank in ["", "  \t"] {
         assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
     }
+}
+
+#[test]
+fn opencode_path_uses_absolute_xdg_and_rejects_relative_roots() {
+    use super::opencode_config_path;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    let home = std::env::temp_dir().join("h");
+    let cfg = std::env::temp_dir().join("x").join("opencode.json");
+    let xdg = std::env::temp_dir().join("other config");
+    let default: PathBuf = home.join(".config/opencode/opencode.json");
+    let p = |c: Option<&Path>, e: Option<&OsStr>| opencode_config_path(c, e, Some(&home));
+    assert_eq!(p(None, None).unwrap(), default);
+    assert_eq!(p(None, Some(OsStr::new(""))).unwrap(), default);
+    assert_eq!(
+        p(None, Some(xdg.as_os_str())).unwrap(),
+        xdg.join("opencode/opencode.json")
+    );
+    assert_eq!(p(Some(&cfg), Some(xdg.as_os_str())).unwrap(), cfg);
+    assert_eq!(p(Some(&cfg), Some(OsStr::new("rel"))).unwrap(), cfg);
+    assert_eq!(
+        p(None, Some(OsStr::new("rel"))).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        p(None, Some(OsStr::new(" "))).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]
