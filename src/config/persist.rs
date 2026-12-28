@@ -209,20 +209,28 @@ fn save_document(path: &Path, doc: DocumentMut, kind: io::ErrorKind) -> io::Resu
     Ok(updated)
 }
 
-fn valid_provider_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+fn valid_provider_reference(name: &str) -> bool {
+    !name.trim().is_empty()
         && !matches!(name, "disabled" | "passthrough" | "local" | "direct" | "os")
         && !looks_secret(name)
+}
+
+// A configured TOML key may be quoted. Only new names need the editor's ASCII syntax.
+pub(crate) fn valid_provider_name(name: &str, original: Option<&str>) -> bool {
+    valid_provider_reference(name)
+        && (original == Some(name)
+            || name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
 }
 
 fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::Result<()> {
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            if !valid_provider_name(provider) || model.trim().is_empty() {
+            // This is a reference, not a new key. save_document validates the
+            // provider and any override for this role before replacing the file.
+            if model.trim().is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if let Some(table) = routing.get_mut(role).and_then(Item::as_table_like_mut) {
@@ -304,7 +312,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
     let (mut doc, current) = read_document(path, false)?;
     match edit {
         ModelEdit::Add { name, provider } => {
-            if !valid_provider_name(&name) {
+            if !valid_provider_name(&name, None) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Invalid provider name",
@@ -343,7 +351,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
                     "Provider does not exist",
                 ));
             }
-            if !valid_provider_name(&name)
+            if !valid_provider_name(&name, Some(&original))
                 || (original != name && current.providers.contains_key(&name))
             {
                 return Err(io::Error::new(
@@ -371,7 +379,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if original != name {
                 let mut renamed = Vec::new();
                 for (role, route) in current.routing.iter() {
-                    if route.provider() == original {
+                    if route.references_provider(role, &original) {
                         let next = match route {
                             RoleRoute::Named(_) => RoleRoute::Named(name.clone()),
                             RoleRoute::WithModel { model, .. } => RoleRoute::WithModel {
@@ -404,7 +412,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if current
                 .routing
                 .iter()
-                .any(|(_, route)| route.provider() == name)
+                .any(|(role, route)| route.references_provider(role, &name))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -484,6 +492,7 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn optional_settings_survive_edits_and_migration_without_rewriting_private_phrases() {
@@ -662,6 +671,132 @@ macos_stream_idle_secs = 3
         )
         .unwrap();
         assert!(!removed.providers.contains_key("cloud"));
+    }
+
+    #[test]
+    fn renaming_an_unused_disabled_provider_leaves_builtin_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "version=1\n[routing]\n[providers.disabled]\nkind='sglang-omni'\nmodel='abc'\n",
+        )
+        .unwrap();
+        let updated = save_model_edit(
+            &path,
+            ModelEdit::Edit {
+                original: "disabled".into(),
+                name: "renamed".into(),
+                provider: ProviderConfig {
+                    kind: "sglang-omni".into(),
+                    model: Some("abc".into()),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routing.brain.provider(), "disabled");
+        assert_eq!(updated.routing.speech.provider(), "disabled");
+        assert!(updated.providers.contains_key("renamed"));
+        assert!(!updated.providers.contains_key("disabled"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("brain"));
+        assert!(!text.contains("speech"));
+        let removed = save_model_edit(
+            &path,
+            ModelEdit::Remove {
+                name: "renamed".into(),
+            },
+        )
+        .unwrap();
+        assert!(removed.providers.is_empty());
+        assert_eq!(removed.routing.brain.provider(), "disabled");
+    }
+
+    #[test]
+    fn renaming_a_brain_provider_named_local_leaves_the_decide_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "version=1\n[routing]\nbrain='local'\n[providers.local]\nkind='ollama'\nmodel='abc'\n",
+        )
+        .unwrap();
+        let updated = save_model_edit(
+            &path,
+            ModelEdit::Edit {
+                original: "local".into(),
+                name: "renamed".into(),
+                provider: ProviderConfig {
+                    kind: "ollama".into(),
+                    model: Some("abc".into()),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routing.brain.provider(), "renamed");
+        assert_eq!(updated.routing.decide.provider(), "local");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("brain"));
+        assert!(!text.contains("decide"));
+    }
+
+    #[test]
+    fn existing_quoted_provider_name_allows_edits_and_role_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "version=1\n[routing]\nbrain='模型.本地'\n[providers.'模型.本地']\nkind='ollama'\nmodel='abc'\n",
+        )
+        .unwrap();
+        let route = RoleRoute::WithModel {
+            provider: "模型.本地".into(),
+            model: "override".into(),
+        };
+        let updated = save_model_edit(
+            &path,
+            ModelEdit::Bind {
+                role: "brain".into(),
+                route: route.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routing.brain, route);
+        let edited = save_model_edit(
+            &path,
+            ModelEdit::Edit {
+                original: "模型.本地".into(),
+                name: "模型.本地".into(),
+                provider: ProviderConfig {
+                    kind: "ollama".into(),
+                    model: Some("updated".into()),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            edited.providers["模型.本地"].model.as_deref(),
+            Some("updated")
+        );
+        let before = fs::read(&path).unwrap();
+        let provider = edited.providers["模型.本地"].clone();
+        for edit in [
+            ModelEdit::Add {
+                name: "新的".into(),
+                provider: provider.clone(),
+            },
+            ModelEdit::Edit {
+                original: "模型.本地".into(),
+                name: "新的".into(),
+                provider,
+            },
+        ] {
+            assert!(save_model_edit(&path, edit).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

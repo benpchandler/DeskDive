@@ -1389,6 +1389,37 @@ fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supp
 }
 
 #[test]
+fn confirming_an_unchanged_quoted_name_does_not_rename_the_provider() {
+    let (_dir, path, mut app) =
+        fixture("brain=' local-model '\n[providers.' local-model ']\nkind='ollama'\nmodel='abc'\n");
+    keys(
+        &mut app,
+        &[Char('2'), Char('e'), Enter, Enter, End, Up, Up, Enter],
+    );
+    type_text(&mut app, "37");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.routing.brain.provider(), " local-model ");
+    assert_eq!(saved.providers[" local-model "].timeout_secs, Some(37));
+}
+
+#[test]
+fn existing_quoted_provider_name_survives_a_timeout_edit() {
+    let (_dir, path, mut app) = fixture(
+        "brain='模型.本地'\n[providers.'模型.本地']\nkind='ollama'\nmodel='abc' # keep model\n",
+    );
+    keys(&mut app, &[Char('2'), Char('e'), End, Up, Up, Enter]);
+    type_text(&mut app, "37");
+    keys(&mut app, &[Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.routing.brain.provider(), "模型.本地");
+    assert_eq!(saved.providers["模型.本地"].timeout_secs, Some(37));
+    assert!(fs::read_to_string(path).unwrap().contains("# keep model"));
+}
+
+#[test]
 fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor() {
     let (_dir, path, mut app) = fixture(
         "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc' # model\nvision_max_edge=900\ntimeout_secs=42 # timeout\n[control]\nmodel_timeout_secs=87 # global\n",
@@ -1487,6 +1518,75 @@ fn role_overrides_survive_rename_and_block_referenced_delete() {
     assert!(cfg.providers.contains_key("studio2"));
     assert_eq!(cfg.routing.brain.provider(), "disabled")
 }
+
+#[test]
+fn builtin_routes_do_not_follow_a_provider_rename() {
+    let (_root, path, mut a) = fixture(
+        "brain={provider='local', model='override'}\n[providers.local]\nkind='ollama'\nmodel='abc'\n",
+    );
+    keys(
+        &mut a,
+        &[Char('2'), Char('e'), Enter, Char('2'), Enter, End, Enter],
+    );
+    assert_eq!(a.notice, Some(MsgKey::TuiSaved));
+    let cfg = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        cfg.routing.brain,
+        RoleRoute::WithModel {
+            provider: "local2".into(),
+            model: "override".into()
+        }
+    );
+    assert_eq!(cfg.routing.decide.provider(), "local");
+    assert!(!fs::read_to_string(path).unwrap().contains("decide"));
+}
+
+#[test]
+fn builtin_routes_do_not_block_deleting_an_unused_provider() {
+    for name in ["local", "os", "direct", "disabled"] {
+        let (_root, path, mut a) =
+            fixture(&format!("[providers.{name}]\nkind='ollama'\nmodel='abc'\n"));
+        let before = AppConfig::from_file(&path).unwrap();
+        keys(&mut a, &[Char('2'), Char('d'), Down, Enter]);
+        assert_eq!(a.notice, Some(MsgKey::TuiSaved), "{name}");
+        let after = AppConfig::from_file(path).unwrap();
+        assert!(after.providers.is_empty());
+        assert_eq!(after.routing, before.routing);
+    }
+}
+
+#[test]
+fn a_provider_named_local_keeps_its_brain_model_override() {
+    let (_root, path, mut a) = fixture(
+        "brain={provider='local', model='special'}\n[providers.local]\nkind='ollama'\nmodel='base-model'\n",
+    );
+    keys(&mut a, &[Char('2'), Down, Down, Enter, Enter, End, Enter]);
+    assert_eq!(a.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        saved.routing.brain,
+        RoleRoute::WithModel {
+            provider: "local".into(),
+            model: "special".into()
+        }
+    );
+    assert_eq!(
+        a.handle(Char('t')),
+        Action::Probe {
+            name: "local".into(),
+            role: Some("brain".into())
+        }
+    );
+}
+
+#[test]
+fn builtin_decide_does_not_display_or_probe_a_provider_named_local() {
+    let (_root, _path, mut a) = fixture("[providers.local]\nkind='ollama'\nmodel='base-model'\n");
+    keys(&mut a, &[Char('2'), Down, Down, Down]);
+    assert_eq!(a.handle(Char('t')), Action::None);
+    assert!(!draw(&a, 120, 32).contains("base-model"));
+}
+
 #[test]
 fn model_key_paste_never_echoes_or_writes_the_draft() {
     let (root, path, mut app) = fixture("[providers.studio]\nkind='ollama'\nmodel='abc'\n");
@@ -1658,6 +1758,36 @@ fn pending_paste_replays_past_a_failed_enter_only_while_the_draft_stays_open() {
         poll_paste(&mut pending, &mut app, Some(pressed(Esc))),
         Some(Esc)
     );
+}
+
+#[test]
+fn speech_binding_keeps_passthrough_when_only_the_brain_route_has_a_model() {
+    for speech in ["passthrough", "disabled"] {
+        let (_root, path, mut app) = fixture(&format!(
+            "brain={{provider='studio',model='voice-a'}}\nspeech='{speech}'\n[providers.studio]\nkind='openai-realtime'\n"
+        ));
+        let original = AppConfig::from_file(&path).unwrap();
+        keys(&mut app, &[Char('2'), End, Enter]);
+        assert!(draw(&app, 100, 28).contains("Pass audio to Brain"));
+        if speech == "disabled" {
+            keys(&mut app, &[Down]);
+        }
+        keys(&mut app, &[Enter, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let saved = AppConfig::from_file(&path).unwrap();
+        assert_eq!(saved.routing.speech.provider(), "passthrough");
+        assert_eq!(saved.routing.brain, original.routing.brain);
+        assert_eq!(saved.providers, original.providers);
+    }
+}
+
+#[test]
+fn text_only_brain_override_does_not_offer_audio_passthrough() {
+    let (_root, _path, mut app) = fixture(
+        "brain={provider='studio',model='text-a'}\n[providers.studio]\nkind='openai-compat'\n",
+    );
+    keys(&mut app, &[Char('2'), End, Enter]);
+    assert!(!draw(&app, 100, 28).contains("Pass audio to Brain"));
 }
 
 #[test]
@@ -1918,6 +2048,7 @@ fn endpoint_defaults_focus_the_first_missing_field_in_setup_and_models() {
     let ui = I18nCatalog::new(Locale::En);
     for (kind, focus) in [
         ("ollama", MsgKey::ModelsModelId),
+        ("openai-compat", MsgKey::ModelsModelId),
         ("aggregate", MsgKey::ModelsEndpoint),
     ] {
         let (root, _, mut app) = fixture("");
@@ -1971,6 +2102,54 @@ fn new_provider_form_requires_explicit_model_for_generic_protocols() {
         }
         keys(&mut a, &[Enter, End, Enter]);
         assert_eq!(a.notice, Some(MsgKey::ModelsRequired), "{kind}");
+        let text = draw(&a, 100, 30);
+        assert!(
+            text.contains(&format!(
+                "> {}",
+                I18nCatalog::new(Locale::En).text(MsgKey::ModelsModelId)
+            )),
+            "{kind}\n{text}"
+        );
+    }
+}
+
+#[test]
+fn visiting_model_id_does_not_pin_a_preset_when_changing_protocol() {
+    let (_root, path, mut app) =
+        fixture("brain='studio'\n[providers.studio]\nkind='deepseek-chat'\n");
+    keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down]);
+    let form = draw(&app, 120, 32);
+    assert!(
+        form.lines()
+            .any(|line| line.contains("Model ID") && line.contains("deepseek-chat")),
+        "{form}"
+    );
+    keys(
+        &mut app,
+        &[Enter, Enter, Up, Up, Enter, Down, Enter, End, Enter],
+    );
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let cfg = AppConfig::from_file(&path).unwrap();
+    let provider = &cfg.providers["studio"];
+    assert_eq!(provider.kind, "gemini-live");
+    assert_eq!(provider.model, None);
+}
+
+#[test]
+fn an_explicit_model_equal_to_the_preset_remains_editable() {
+    for (model, typed) in [("", "deepseek-chat"), ("model='deepseek-chat'", "")] {
+        let (_root, path, mut app) = fixture(&format!(
+            "brain='studio'\n[providers.studio]\nkind='deepseek-chat'\n{model}\n"
+        ));
+        keys(&mut app, &[Char('2'), Char('e'), Down, Down, Down, Enter]);
+        type_text(&mut app, typed);
+        keys(&mut app, &[Enter, End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        let cfg = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            cfg.providers["studio"].model.as_deref(),
+            Some("deepseek-chat")
+        );
     }
 }
 

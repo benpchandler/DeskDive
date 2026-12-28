@@ -1097,6 +1097,23 @@ impl RoleRoutes {
 }
 
 impl RoleRoute {
+    /// Match the role-specific built-ins in RoutePlan::resolve. For example,
+    /// "local" can name a Brain provider without binding the Decide role.
+    pub(crate) fn is_builtin(role: &str, name: &str) -> bool {
+        matches!(
+            (role, name),
+            (_, "disabled")
+                | ("speech", "passthrough")
+                | ("decide", "local")
+                | ("motor", "direct")
+                | ("verify", "os")
+        )
+    }
+
+    pub(crate) fn references_provider(&self, role: &str, name: &str) -> bool {
+        self.provider() == name && !Self::is_builtin(role, name)
+    }
+
     pub fn provider(&self) -> &str {
         match self {
             Self::Named(name) | Self::WithModel { provider: name, .. } => name,
@@ -1321,14 +1338,7 @@ impl AppConfig {
         route: &RoleRoute,
     ) -> Result<Option<ProviderConfig>, ModelError> {
         let name = route.provider();
-        if matches!(
-            (role, name),
-            (_, "disabled")
-                | ("speech", "passthrough")
-                | ("decide", "local")
-                | ("motor", "direct")
-                | ("verify", "os")
-        ) {
+        if RoleRoute::is_builtin(role, name) {
             return match route {
                 RoleRoute::Named(_) => Ok(None),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),

@@ -3,9 +3,14 @@ use super::*;
 use crate::{
     config::{
         ModelEdit, PROVIDER_KINDS, ProbeStage, ProbeStatus, ProviderConfig, ProviderProbeResult,
-        RoleRoute, SecretValue, effective_model_id, persist::save_model_edit,
+        RoleRoute, SecretValue, effective_model_id,
+        persist::{save_model_edit, valid_provider_name},
     },
-    models::{CapabilityRole as Role, Catalog, ModelError, WireProtocol},
+    models::{
+        BrainPlan, CapabilityRole as Role, Catalog, EnginePresetId, ModelError, RoutePlan,
+        WireProtocol,
+        catalog::{requires_model, resolve_endpoint},
+    },
 };
 use std::collections::BTreeMap;
 
@@ -73,8 +78,16 @@ fn builtin(name: &str) -> Option<K> {
         _ => return None,
     })
 }
-fn provider_name(name: &str, ui: Ui) -> String {
-    builtin(name).map_or_else(|| ui.safe(name), |k| ui.text(k).into())
+fn provider_name(role: Role, name: &str, ui: Ui) -> String {
+    builtin(name)
+        .filter(|_| RoleRoute::is_builtin(role.as_str(), name))
+        .map_or_else(|| ui.safe(name), |k| ui.text(k).into())
+}
+fn role_provider<'a>(cfg: &'a AppConfig, role: Role, name: &str) -> Option<&'a ProviderConfig> {
+    if RoleRoute::is_builtin(role.as_str(), name) {
+        return None;
+    }
+    cfg.providers.get(name)
 }
 fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
     let mut names = match role {
@@ -84,10 +97,9 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
         Role::Decide => vec!["local", "disabled"],
     };
     if role == Role::Speech
-        && let Some(p) = cfg.providers.get(cfg.routing.brain.provider())
-        && Catalog
-            .resolve_provider(cfg.routing.brain.provider(), p, Role::Brain)
-            .is_ok_and(|r| r.capabilities.duplex_audio)
+        && let Ok(plan) = RoutePlan::resolve(cfg, &Catalog)
+        && let BrainPlan::Remote(brain) = plan.brain
+        && brain.capabilities.duplex_audio
     {
         names.push("passthrough")
     }
@@ -97,7 +109,9 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
         .chain(
             cfg.providers
                 .iter()
-                .filter(|(_, p)| p.supports_role(role.as_str()))
+                .filter(|(name, p)| {
+                    !RoleRoute::is_builtin(role.as_str(), name) && p.supports_role(role.as_str())
+                })
                 .map(|(name, _)| name.clone()),
         )
         .collect()
@@ -105,7 +119,7 @@ fn destinations(cfg: &AppConfig, role: Role) -> Vec<String> {
 fn users(cfg: &AppConfig, name: &str) -> Vec<Role> {
     ROLES
         .into_iter()
-        .filter(|&role| route(cfg, role).provider() == name)
+        .filter(|&role| route(cfg, role).references_provider(role.as_str(), name))
         .collect()
 }
 const REALTIME: &str = "openai-realtime";
@@ -161,11 +175,33 @@ fn kind_of(p: &ProviderConfig) -> &str {
         .resolve_protocol(p)
         .map_or(p.kind.as_str(), |p| p.profile_adapter())
 }
+// A draft can have a known address before its model or generation options
+// are valid. Keep full route checks for active bindings.
+fn endpoint_preview(p: &ProviderConfig) -> Option<String> {
+    if let Some(ep) = &p.endpoint {
+        return Some(ep.clone());
+    }
+    let protocol = Catalog.resolve_protocol(p).ok()?;
+    resolve_endpoint(p, EnginePresetId::from_kind(p.kind.trim()), protocol)
+        .ok()
+        .map(|ep| ep.0)
+}
+
 fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
     }
-    p.resolved_access().ok()?.endpoint
+    // Saving drops a voice the protocol rejects, so it must not hide the endpoint.
+    let p = ProviderConfig {
+        voice: None,
+        ..p.clone()
+    };
+    ROLES.into_iter().find_map(|role| {
+        Catalog
+            .resolve_provider(&p.kind, &p, role)
+            .ok()
+            .map(|r| r.endpoint.0)
+    })
 }
 fn thinking(p: &ProviderConfig) -> bool {
     match kind_of(p) {
@@ -214,12 +250,25 @@ fn shared(cfg: &AppConfig, p: &ProviderConfig, exclude: &str) -> Vec<String> {
         .map(|(name, _)| name.clone())
         .collect()
 }
+fn missing_required_model(p: &ProviderConfig) -> bool {
+    effective_model_id(p).is_none()
+        && Catalog
+            .resolve_protocol(p)
+            .is_ok_and(|protocol| requires_model(p.kind.trim(), protocol))
+}
+
 fn validate_endpoint(p: &ProviderConfig) -> Result<(), K> {
+    validate_address(p, endpoint(p))
+}
+
+fn validate_address(p: &ProviderConfig, address: Option<String>) -> Result<(), K> {
     let protocol = Catalog
         .resolve_protocol(p)
         .map_err(|_| K::ModelsInvalidRoute)?;
-    let Some(ep) = endpoint(p) else {
-        return Err(if protocol == WireProtocol::DashScopeRealtime {
+    let Some(ep) = address else {
+        return Err(if endpoint_preview(p).is_some() {
+            K::ModelsInvalidRoute
+        } else if protocol == WireProtocol::DashScopeRealtime {
             K::ModelsInvalidWorkspace
         } else {
             K::ModelsRequired
@@ -377,7 +426,7 @@ impl ProviderForm {
         match field {
             K::ModelsName => self.name.clone(),
             K::ModelsProtocol => protocol(kind_of(p), ui),
-            K::ModelsEndpoint => endpoint(p).unwrap_or_default(),
+            K::ModelsEndpoint => endpoint_preview(p).unwrap_or_default(),
             K::ModelsModelId => {
                 if self.needs_model() {
                     p.model.clone().unwrap_or_default()
@@ -404,13 +453,7 @@ impl ProviderForm {
         self.selected = index(&self.fields(), &key)
     }
     fn validate(&mut self, cfg: &AppConfig) -> Result<(), K> {
-        if self.name.is_empty()
-            || builtin(&self.name).is_some()
-            || !self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !valid_provider_name(&self.name, self.original.as_deref()) {
             self.select(K::ModelsName);
             return Err(K::ModelsRequired);
         }
@@ -418,17 +461,39 @@ impl ProviderForm {
             self.select(K::ModelsName);
             return Err(K::ModelsNameTaken);
         }
-        if let Err(k) = validate_endpoint(&self.provider) {
-            self.select(if k == K::ModelsInvalidWorkspace {
-                K::ModelsWorkspace
-            } else {
-                K::ModelsEndpoint
-            });
-            return Err(k);
-        }
-        if self.needs_model() && effective_model_id(&self.provider).is_none() {
+        if self.needs_model() && self.provider.model.is_none() {
             self.select(K::ModelsModelId);
             return Err(K::ModelsRequired);
+        }
+        let address = if let Some(original) = &self.original
+            && missing_required_model(&self.provider)
+        {
+            // An unbound provider needs an address but has no route to resolve yet.
+            let mut address = validate_address(&self.provider, endpoint_preview(&self.provider));
+            for (_, route) in cfg.routing.iter().filter(|(_, r)| r.provider() == original) {
+                let RoleRoute::WithModel { model, .. } = route else {
+                    self.select(K::ModelsModelId);
+                    return Err(K::ModelsRequired);
+                };
+                address = validate_endpoint(&ProviderConfig {
+                    model: Some(model.clone()),
+                    ..self.provider.clone()
+                });
+                if address.is_err() {
+                    break;
+                }
+            }
+            address
+        } else {
+            validate_endpoint(&self.provider)
+        };
+        if let Err(k) = address {
+            self.select(match k {
+                K::ModelsInvalidWorkspace => K::ModelsWorkspace,
+                K::ModelsInvalidRoute => K::ModelsProtocol,
+                _ => K::ModelsEndpoint,
+            });
+            return Err(k);
         }
         let aggregate = kind_of(&self.provider) == "aggregate";
         if self.secret.is_none()
@@ -485,7 +550,13 @@ impl ProviderForm {
             Input::Edit(e) => match key {
                 Esc => self.input = Input::Browse,
                 Enter => {
-                    let raw = e.value.trim();
+                    // An existing quoted TOML key can include surrounding whitespace.
+                    let raw = if field == K::ModelsName && self.original.as_ref() == Some(&e.value)
+                    {
+                        e.value.as_str()
+                    } else {
+                        e.value.trim()
+                    };
                     let value = (!raw.is_empty()).then(|| raw.to_owned());
                     match field {
                         K::ModelsName => self.name = value.ok_or(K::ModelsRequired)?,
@@ -593,7 +664,15 @@ impl ProviderForm {
                         )),
                         K::ModelsBind => Input::Choose(index(&roles, &self.role)),
                         K::ModelsApiKey => Input::Edit(Editor::default()),
+                        // A default shown in the preview is not an explicit override.
+                        K::ModelsEndpoint if self.provider.endpoint.is_none() => {
+                            Input::Edit(Editor::default())
+                        }
                         TIMEOUT if self.provider.timeout_secs.is_none() => {
+                            Input::Edit(Editor::default())
+                        }
+                        // Show the preset when browsing, but edit only the stored override.
+                        K::ModelsModelId if self.provider.model.is_none() => {
                             Input::Edit(Editor::default())
                         }
                         K::TuiSave => {
@@ -750,12 +829,13 @@ impl Models {
         match &self.view {
             View::Form(form) => form.accepts_paste(),
             View::Binding {
+                role,
                 choices,
                 selected,
                 field: 1,
                 input: Input::Browse | Input::Edit(_),
                 ..
-            } => builtin(&choices[*selected]).is_none(),
+            } => !RoleRoute::is_builtin(role.as_str(), &choices[*selected]),
             View::Key {
                 selected: 0,
                 confirm: false,
@@ -1006,7 +1086,7 @@ impl Models {
                 input,
                 field,
             } => {
-                let builtin = builtin(&choices[*selected]).is_some();
+                let builtin = RoleRoute::is_builtin(role.as_str(), &choices[*selected]);
                 match input {
                     Input::Choose(i) => {
                         if key == Esc {
@@ -1073,7 +1153,7 @@ impl Models {
                                         Input::Edit(Editor::new(model.as_deref().unwrap_or("")))
                                 }
                                 _ => {
-                                    if let Some(p) = self.cfg.providers.get(name) {
+                                    if let Some(p) = role_provider(&self.cfg, *role, name) {
                                         let mut p = p.clone();
                                         if model.is_some() {
                                             p.model = model.clone()
@@ -1242,10 +1322,8 @@ impl Models {
         }
         let role = self.role()?;
         let name = route(&self.cfg, role).provider();
-        self.cfg
-            .providers
-            .contains_key(name)
-            .then(|| (name.into(), Some(role.as_str().into())))
+        role_provider(&self.cfg, role, name)?;
+        Some((name.into(), Some(role.as_str().into())))
     }
     pub fn probe_result(
         &mut self,
@@ -1299,7 +1377,7 @@ impl Models {
     }
     pub fn saved_route(&self, ui: Ui, body: &mut Rows) {
         let brain = self.cfg.routing.brain.provider();
-        if let Some(p) = self.cfg.providers.get(brain) {
+        if let Some(p) = role_provider(&self.cfg, Role::Brain, brain) {
             body.push(format!(
                 "{}   {} / {}",
                 ui.text(K::RoleBrain),
@@ -1318,7 +1396,7 @@ impl Models {
         let Some((name, _)) = self.target() else {
             if let Some(role) = self.role() {
                 body.heading(t(role_key(role)));
-                body.push(provider_name(route(&self.cfg, role).provider(), ui))
+                body.push(provider_name(role, route(&self.cfg, role).provider(), ui))
             } else if self.cfg.providers.is_empty() {
                 body.push(t(K::SetupModelLater))
             }
@@ -1425,8 +1503,8 @@ impl Models {
                 body.heading(t(K::ModelsRoles));
                 for (i, role) in ROLES.into_iter().enumerate() {
                     let r = route(&self.cfg, role);
-                    let mut value = provider_name(r.provider(), ui);
-                    if let Some(p) = self.cfg.providers.get(r.provider()) {
+                    let mut value = provider_name(role, r.provider(), ui);
+                    if let Some(p) = role_provider(&self.cfg, role, r.provider()) {
                         let id = effective(&self.cfg, role, p);
                         if !id.is_empty() {
                             value.push_str(" / ");
@@ -1557,7 +1635,7 @@ impl Models {
                 match input {
                     Input::Choose(i) => page.menu(
                         role_key(*role),
-                        choices.iter().map(|name| provider_name(name, ui)),
+                        choices.iter().map(|name| provider_name(*role, name, ui)),
                         *i,
                     ),
                     Input::Leave(i) => page.menu(
@@ -1571,12 +1649,12 @@ impl Models {
                         page.body.field(
                             *field == 0,
                             t(K::CliProvider),
-                            &provider_name(name, ui),
+                            &provider_name(*role, name, ui),
                             None,
                             false,
                             ui,
                         );
-                        if let Some(p) = self.cfg.providers.get(name) {
+                        if let Some(p) = role_provider(&self.cfg, *role, name) {
                             let editor = if let Input::Edit(e) = input {
                                 Some(e)
                             } else {
@@ -1600,7 +1678,12 @@ impl Models {
                         }
                         page.body.blank();
                         page.body.item(
-                            *field == if builtin(name).is_some() { 1 } else { 2 },
+                            *field
+                                == if RoleRoute::is_builtin(role.as_str(), name) {
+                                    1
+                                } else {
+                                    2
+                                },
                             t(K::TuiSave),
                         );
                         if matches!(input, Input::Edit(_)) {
@@ -1630,24 +1713,23 @@ mod tests {
     fn preset_endpoint_and_invalid_field_are_independent_of_model_id() {
         let cfg = AppConfig::default();
         for setup in [false, true] {
-            let mut form = ProviderForm::new("ollama", setup);
-            assert_eq!(
-                endpoint(&form.provider).as_deref(),
-                Some("http://127.0.0.1:11434")
-            );
-            assert_eq!(form.validate(&cfg), Err(K::ModelsRequired));
-            assert_eq!(form.fields()[form.selected], K::ModelsModelId);
-            form.provider.endpoint = Some("invalid".into());
-            assert_eq!(form.validate(&cfg), Err(K::ModelsInvalidEndpoint));
-            assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
-            assert_eq!(form.provider.endpoint.as_deref(), Some("invalid"));
-            form.provider.endpoint = Some("http://localhost:1234".into());
-            form.provider.model = Some("selected".into());
-            assert_eq!(form.validate(&cfg), Ok(()));
-            assert_eq!(
-                endpoint(&form.provider).as_deref(),
-                Some("http://localhost:1234")
-            );
+            for kind in ["ollama", "openai-compat"] {
+                let mut form = ProviderForm::new(kind, setup);
+                assert!(endpoint_preview(&form.provider).is_some(), "{kind}");
+                assert_eq!(form.validate(&cfg), Err(K::ModelsRequired), "{kind}");
+                assert_eq!(form.fields()[form.selected], K::ModelsModelId);
+                form.provider.model = Some("selected".into());
+                form.provider.endpoint = Some("invalid".into());
+                assert_eq!(form.validate(&cfg), Err(K::ModelsInvalidEndpoint));
+                assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
+                assert_eq!(form.provider.endpoint.as_deref(), Some("invalid"));
+                form.provider.endpoint = Some("http://localhost:1234".into());
+                assert_eq!(form.validate(&cfg), Ok(()));
+                assert_eq!(
+                    endpoint(&form.provider).as_deref(),
+                    Some("http://localhost:1234")
+                );
+            }
             assert!(cfg.providers.is_empty());
 
             let mut form = ProviderForm::new("aggregate", setup);
