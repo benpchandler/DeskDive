@@ -3399,3 +3399,222 @@ async fn mcp_hud_progress_reports_live_model_and_client_label() {
         "Gemini Neon High · Antigravity"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_replies() {
+    use deskdive::hud_session::{
+        HudSessionCue, HudSessionHost, list_bubbles_at, ping_at, revoke_at, serve_on_socket,
+        submit_bubble_reply_at,
+    };
+    use deskdive::overlay::phase2::{AgentNote, BubbleAgentStatus, MessageBubble, WindowAttention};
+    use std::time::Duration;
+
+    struct TestHudHost;
+    impl HudSessionHost for TestHudHost {
+        fn show_status(&self, _active: bool, _text: String, _progress: Option<(u16, u16)>) {}
+        fn set_paused(&self, _paused: bool, _text: String, _progress: Option<(u16, u16)>) {}
+        fn set_agent_note(&self, _note: Option<AgentNote>) {}
+        fn set_window_attention(&self, _attention: Option<WindowAttention>) {}
+        fn set_active_model(&self, _model: Option<String>) {}
+        fn sync_bubbles(&self, _bubbles: &[MessageBubble]) {}
+        fn emit_cue(&self, _cue: HudSessionCue) {}
+        fn dismiss(&self) {}
+        fn hud_window_ids(&self) -> [u32; 3] {
+            [0; 3]
+        }
+        fn capture(
+            &self,
+            _display_id: u32,
+            _bounds: Rect,
+            _target_size: Option<(u32, u32)>,
+        ) -> Result<(image::RgbaImage, bool), String> {
+            Err("unused in bubble test".into())
+        }
+        fn stop_stream(&self) {}
+    }
+
+    let dir = std::path::PathBuf::from(format!(
+        "/tmp/dd-mcp-bubbles-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("hud.sock");
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(serve_on_socket(sock.clone(), Arc::new(TestHudHost), rx));
+    for _ in 0..40 {
+        if ping_at(&sock).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let io_a = Arc::new(Harness::default());
+    let control_a = io_a.start().await;
+    let host_a = LocalHost::new(control_a);
+    let dispatcher_a = Dispatcher::new(&host_a).with_hud_socket(sock.clone());
+
+    let io_b = Arc::new(Harness::default());
+    let control_b = io_b.start().await;
+    let host_b = LocalHost::new(control_b);
+    let dispatcher_b = Dispatcher::new(&host_b).with_hud_socket(sock.clone());
+
+    // Initialize both independent MCP clients with distinct model + client identities.
+    let _ = dispatcher_a
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "Antigravity", "model": "Gemini Neon High"}
+            }
+        }))
+        .await;
+    let _ = dispatcher_b
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "Codex", "model": "GPT-5.4"}
+            }
+        }))
+        .await;
+
+    // Client A pushes a bubble with id="status" and blocks on wait_reply=true while
+    // Client B concurrently pushes with the SAME id="status", tests isolation, and replies arrive.
+    let owner_a = dispatcher_a.owner_id().to_owned();
+    let sock_b = sock.clone();
+    let (wait_resp, (id_a, id_b)) = tokio::join!(
+        async {
+            dispatcher_a
+                .dispatch(call(
+                    2,
+                    "overlay_bubble",
+                    json!({
+                        "action": "push",
+                        "id": "status",
+                        "title": "Tuile",
+                        "body": "Should I merge TLE-4586?",
+                        "tone": "attention",
+                        "wait_reply": true,
+                        "timeout_secs": 5
+                    }),
+                ))
+                .await
+                .unwrap()
+        },
+        async {
+            // Wait until Client A's bubble is registered as Waiting.
+            let mut id_a = String::new();
+            for _ in 0..40 {
+                let cur = list_bubbles_at(&sock_b).unwrap();
+                if let Some(b) = cur.iter().find(|b| b.owner_id.as_deref() == Some(owner_a.as_str()))
+                    && b.status == BubbleAgentStatus::Waiting
+                {
+                    id_a = b.id.clone();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(id_a, "status");
+
+            // While Client A is waiting, Client B concurrently pushes with the SAME id="status"
+            // — must auto-disambiguate and preserve Client A's card + badge.
+            let push_b = dispatcher_b
+                .dispatch(call(
+                    2,
+                    "overlay_bubble",
+                    json!({
+                        "action": "push",
+                        "id": "status",
+                        "title": "Mail",
+                        "body": "Draft ready for review"
+                    }),
+                ))
+                .await
+                .unwrap();
+            let id_b = push_b["result"]["structuredContent"]["bubble_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(id_b, id_a);
+            let bubbles = list_bubbles_at(&sock_b).unwrap();
+            assert_eq!(bubbles.len(), 2);
+            assert!(bubbles.iter().any(|b| {
+                b.id == id_a && b.agent_label.as_deref() == Some("Gemini Neon High · Antigravity")
+            }));
+            assert!(bubbles
+                .iter()
+                .any(|b| b.id == id_b && b.agent_label.as_deref() == Some("GPT-5.4 · Codex")));
+
+            // Client B cannot dismiss Client A's bubble.
+            let cross_dismiss = dispatcher_b
+                .dispatch(call(
+                    3,
+                    "overlay_bubble",
+                    json!({"action": "dismiss", "id": id_a}),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                cross_dismiss.get("error").is_some(),
+                "Client B must be rejected when dismissing Client A's bubble: {cross_dismiss}"
+            );
+
+            // User replies to BOTH bubbles via hud-session (same path as bubbles.m Enter key).
+            submit_bubble_reply_at(&sock_b, id_a.clone(), "yes merge it".into()).unwrap();
+            submit_bubble_reply_at(&sock_b, id_b.clone(), "add CC to Alice".into()).unwrap();
+            (id_a, id_b)
+        }
+    );
+
+    // Client A's blocked wait_reply immediately resolves with ONLY Client A's reply.
+    assert_eq!(wait_resp["result"]["structuredContent"]["timed_out"], false);
+    assert_eq!(
+        wait_resp["result"]["structuredContent"]["reply"]["text"],
+        "yes merge it"
+    );
+
+    // Client B was not waiting: its very next DeskDive tool call automatically receives
+    // ONLY Client B's reply via piggybacked `user_replies`, then drains cleanly.
+    let next_b = dispatcher_b
+        .dispatch(call(4, "hud_progress", json!({"step": "Updating draft"})))
+        .await
+        .unwrap();
+    let piggy = next_b["result"]["structuredContent"]["user_replies"]
+        .as_array()
+        .expect("piggybacked user_replies attached");
+    assert_eq!(piggy.len(), 1);
+    assert_eq!(piggy[0]["bubble_id"], id_b);
+    assert_eq!(piggy[0]["text"], "add CC to Alice");
+
+    let next_b2 = dispatcher_b
+        .dispatch(call(5, "hud_progress", json!({"done": true})))
+        .await
+        .unwrap();
+    assert!(
+        next_b2["result"]["structuredContent"]
+            .get("user_replies")
+            .is_none(),
+        "replies should drain after piggyback delivery"
+    );
+
+    // Dropping Client B flips only Client B's bubble to Idle while Client A's stays Active.
+    drop(dispatcher_b);
+    let after_drop = list_bubbles_at(&sock).unwrap();
+    assert!(after_drop
+        .iter()
+        .any(|b| b.id == id_b && b.status == BubbleAgentStatus::Idle));
+    assert!(after_drop
+        .iter()
+        .any(|b| b.id == id_a && b.status == BubbleAgentStatus::Active));
+
+    drop(dispatcher_a);
+    assert!(revoke_at(&sock).expect("revoke"));
+    server.await.expect("server join").expect("server ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}

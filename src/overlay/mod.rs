@@ -1065,6 +1065,11 @@ static BUBBLE_DISMISS_HANDLER: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "macos")]
+static BUBBLE_REPLY_HANDLER: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(String, String) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 extern "C" fn on_native_bubble_dismiss(id_utf8: *const std::ffi::c_char) {
     let id = if id_utf8.is_null() {
         None
@@ -1079,6 +1084,31 @@ extern "C" fn on_native_bubble_dismiss(id_utf8: *const std::ffi::c_char) {
     {
         drop(guard);
         cb(id);
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_bubble_reply(
+    id_utf8: *const std::ffi::c_char,
+    text_utf8: *const std::ffi::c_char,
+) {
+    if id_utf8.is_null() || text_utf8.is_null() {
+        return;
+    }
+    let id = unsafe { std::ffi::CStr::from_ptr(id_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    let text = unsafe { std::ffi::CStr::from_ptr(text_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    if id.trim().is_empty() || text.trim().is_empty() {
+        return;
+    }
+    if let Ok(guard) = BUBBLE_REPLY_HANDLER.lock()
+        && let Some(cb) = guard.as_ref().cloned()
+    {
+        drop(guard);
+        cb(id, text);
     }
 }
 
@@ -1100,6 +1130,67 @@ pub fn set_bubble_dismiss_handler(cb: impl Fn(Option<String>) + Send + Sync + 's
     #[cfg(not(target_os = "macos"))]
     {
         let _ = cb;
+    }
+}
+
+/// Register a callback invoked whenever the user submits a reply from any native
+/// floating macOS message bubble (`(bubble_id, reply_text)`).
+pub fn set_bubble_reply_handler(cb: impl Fn(String, String) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_bubbles_set_reply_cb(
+                cb: Option<extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char)>,
+            );
+        }
+        if let Ok(mut guard) = BUBBLE_REPLY_HANDLER.lock() {
+            *guard = Some(std::sync::Arc::new(cb));
+        }
+        unsafe { deskdive_bubbles_set_reply_cb(Some(on_native_bubble_reply)) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cb;
+    }
+}
+
+/// Walk the current process's parent PID chain on macOS to find the owning GUI app
+/// (e.g. Antigravity, Codex, WezTerm, Cursor, Claude) for zero-config idle-bubble focus.
+pub fn resolve_parent_gui_app() -> Option<(u32, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_resolve_parent_gui_app(
+                start_pid: i32,
+                out_pid: *mut u32,
+                out_name: *mut std::ffi::c_char,
+                out_name_cap: usize,
+            ) -> bool;
+        }
+        let mut pid: u32 = 0;
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            deskdive_resolve_parent_gui_app(
+                std::process::id() as i32,
+                &mut pid,
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len(),
+            )
+        };
+        if ok && pid > 0 {
+            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const std::ffi::c_char) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if !name.is_empty() {
+                return Some((pid, name));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

@@ -417,6 +417,16 @@ pub struct Dispatcher<'a> {
     client_name: Mutex<Option<String>>,
     /// Active LLM model name reported via `hud_progress(model=...)`, `clientInfo.model`, or `DESKDIVE_MODEL`.
     reported_model: Mutex<Option<String>>,
+    /// Unique per-connection owner UUID for multi-agent bubble isolation & reply routing.
+    owner_id: String,
+    /// Owning macOS GUI app (pid, name) walked from parent PID for zero-config idle-bubble focus.
+    parent_app: Option<(u32, String)>,
+    /// Optional generic reply hook (`DESKDIVE_REPLY_HOOK`: HTTP(S) URL or shell command).
+    reply_hook: Option<String>,
+    /// Optional isolated hud-session Unix socket override (for parallel multi-client tests).
+    hud_socket_override: Option<std::path::PathBuf>,
+    /// Tracks whether this connection has pushed at least one bubble (avoids reply polling overhead otherwise).
+    has_pushed_bubble: std::sync::atomic::AtomicBool,
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -436,6 +446,10 @@ impl<'a> Dispatcher<'a> {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let reply_hook = std::env::var(crate::hud_session::REPLY_HOOK_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             host,
             session: Mutex::default(),
@@ -446,6 +460,41 @@ impl<'a> Dispatcher<'a> {
             call_claim_serial: Arc::default(),
             client_name: Mutex::new(None),
             reported_model: Mutex::new(env_model),
+            owner_id: uuid::Uuid::new_v4().to_string(),
+            parent_app: crate::overlay::resolve_parent_gui_app(),
+            reply_hook,
+            hud_socket_override: None,
+            has_pushed_bubble: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Connect this dispatcher directly to a specific `hud-session` Unix socket
+    /// (enables isolated multi-client integration tests without touching global env vars).
+    pub fn with_hud_socket(mut self, path: std::path::PathBuf) -> Self {
+        self.hud_socket_override = Some(path);
+        self.use_hud_session = true;
+        self
+    }
+
+    /// Unique per-connection owner ID assigned to this MCP client.
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    fn hud_socket_path(&self, ensure: bool) -> Option<std::path::PathBuf> {
+        if let Some(ref custom) = self.hud_socket_override {
+            return Some(custom.clone());
+        }
+        if !self.use_hud_session {
+            return None;
+        }
+        if ensure {
+            let _ = crate::hud_session::ensure_running();
+        }
+        if crate::hud_session::is_socket_available() {
+            crate::hud_session::default_socket_path().ok()
+        } else {
+            None
         }
     }
 
@@ -458,9 +507,16 @@ impl<'a> Dispatcher<'a> {
     fn publish_active_model(&self) -> Option<String> {
         let label = self.active_model_label();
         if let Some(ref model_label) = label {
-            let sent = if self.use_hud_session {
-                let _ = crate::hud_session::ensure_running();
-                crate::hud_session::notify_model_default(Some(model_label.clone()))
+            let sent = if let Some(sock) = self.hud_socket_path(true) {
+                #[cfg(unix)]
+                {
+                    crate::hud_session::set_model_at(&sock, Some(model_label.clone())).is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock;
+                    false
+                }
             } else {
                 false
             };
@@ -469,6 +525,59 @@ impl<'a> Dispatcher<'a> {
             }
         }
         label
+    }
+
+    fn take_pending_user_replies(
+        &self,
+        bubble_id: Option<String>,
+    ) -> Vec<crate::overlay::phase2::BubbleReply> {
+        if let Some(sock) = self.hud_socket_path(false) {
+            #[cfg(unix)]
+            {
+                return crate::hud_session::take_bubble_replies_at(
+                    &sock,
+                    self.owner_id.clone(),
+                    bubble_id,
+                )
+                .unwrap_or_default();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+            }
+        }
+        MCP_BUBBLES
+            .lock()
+            .unwrap()
+            .take_replies(&self.owner_id, bubble_id.as_deref())
+    }
+
+    fn mark_owner_idle(&self) {
+        if !self
+            .has_pushed_bubble
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(sock) = self.hud_socket_path(false) {
+            #[cfg(unix)]
+            {
+                let _ = crate::hud_session::set_owner_status_at(
+                    &sock,
+                    self.owner_id.clone(),
+                    crate::overlay::phase2::BubbleAgentStatus::Idle,
+                );
+                return;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+            }
+        }
+        MCP_BUBBLES.lock().unwrap().set_owner_status(
+            &self.owner_id,
+            crate::overlay::phase2::BubbleAgentStatus::Idle,
+        );
     }
 
     fn with_call_claim(mut self, dir: Option<std::path::PathBuf>) -> Self {
@@ -580,9 +689,17 @@ impl ClientSession<'_> {
     }
 }
 
+impl Drop for Dispatcher<'_> {
+    fn drop(&mut self) {
+        self.mark_owner_idle();
+    }
+}
+
 impl Dispatcher<'_> {
     pub async fn retire(self) {
-        if let Some(session) = self.session.into_inner().unwrap()
+        self.mark_owner_idle();
+        let session = self.session.lock().unwrap().take();
+        if let Some(session) = session
             && let Some(Some(caps)) = session.registration.get()
             && let Some(host) = self.host.external()
         {
@@ -807,13 +924,15 @@ fn tools() -> Value {
                 "label":{"type":"string","description":"Short badge label perched on the top edge (defaults to 'Needs you in <app>')."},
                 "bounds":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}
             },"additionalProperties":false}},
-        {"name":"overlay_bubble","description":"Pop up one or more dismissible on-screen message bubbles front-and-center (capture-excluded, non-activating, clickable × to dismiss without switching windows). Supports stacking multiple bubbles, updating by id, dismissing one by id, clearing all, or listing active bubbles.","inputSchema":{
+        {"name":"overlay_bubble","description":"Pop up one or more dismissible, replyable on-screen message bubbles front-and-center (capture-excluded, non-activating until the user clicks Reply, screenshotable). Every bubble is replyable and tagged with this agent's model/client badge and isolated owner_id so concurrent agents never clobber or read each other's replies. Pass wait_reply=true on push (or action='wait_reply') to block until the user submits a reply, or call action='take_replies' / rely on automatic user_replies attached to your next DeskDive tool response.","inputSchema":{
             "type":"object","properties":{
-                "action":{"type":"string","enum":["push","dismiss","clear","list"],"default":"push"},
-                "id":{"type":"string","description":"Optional stable bubble ID (replaces existing bubble with same id on push, or targets one bubble on dismiss)."},
+                "action":{"type":"string","enum":["push","wait_reply","take_replies","dismiss","clear","list"],"default":"push"},
+                "id":{"type":"string","description":"Optional bubble ID (updates your own bubble on push, auto-disambiguates if owned by another agent, or targets one bubble on wait_reply/take_replies/dismiss)."},
                 "title":{"type":"string","description":"Optional short header (e.g. 'Mail' or 'Tuile')."},
                 "body":{"type":"string","description":"Message text to display in the bubble (required for action='push')."},
-                "tone":{"type":"string","enum":["info","attention","urgent"],"default":"info"}
+                "tone":{"type":"string","enum":["info","attention","urgent"],"default":"info"},
+                "wait_reply":{"type":"boolean","default":false,"description":"When true on action='push', keep this tool call open until the user submits a reply to the bubble or timeout_secs expires."},
+                "timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120,"description":"Maximum seconds to wait for a user reply when wait_reply=true or action='wait_reply'."}
             },"additionalProperties":false}},
         {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass your LLM model name in `model` on the first call of a task so the Quick Panel displays the active model. Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
             "type":"object","properties":{
@@ -879,9 +998,16 @@ fn handle_mcp_hud_progress(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
         .step
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let updated_resident = if dispatcher.use_hud_session {
-        let _ = crate::hud_session::ensure_running();
-        crate::hud_session::notify_progress_default(step.clone(), progress, req.done).is_some()
+    let updated_resident = if let Some(sock) = dispatcher.hud_socket_path(true) {
+        #[cfg(unix)]
+        {
+            crate::hud_session::set_progress_at(&sock, step.clone(), progress, req.done).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock;
+            false
+        }
     } else {
         false
     };
@@ -1087,88 +1213,306 @@ struct McpBubbleArgs {
     body: Option<String>,
     #[serde(default)]
     tone: crate::overlay::phase2::BubbleTone,
+    #[serde(default)]
+    wait_reply: bool,
+    timeout_secs: Option<u64>,
 }
 
 fn default_push_action() -> String {
     "push".into()
 }
 
-fn handle_mcp_bubble(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<Value, Value> {
     let req: McpBubbleArgs = params(args)?;
-    if use_hud_session {
-        let _ = crate::hud_session::ensure_running();
-    }
-    let (bubbles, hud_session) = match req.action.as_str() {
+    let sock = dispatcher.hud_socket_path(true);
+    let owner_id = dispatcher.owner_id.clone();
+    let timeout = std::time::Duration::from_secs(req.timeout_secs.unwrap_or(120).clamp(1, 600));
+
+    match req.action.as_str() {
         "push" => {
             let body = req.body.unwrap_or_default();
             if body.trim().is_empty() {
                 return Err(error(-32602, "Missing body for overlay_bubble push"));
             }
-            if use_hud_session
-                && let Some(list) = crate::hud_session::push_bubble_default(
-                    req.id.clone(),
-                    req.title.clone(),
-                    body.clone(),
-                    req.tone,
-                )
-            {
-                (list, true)
+            dispatcher
+                .has_pushed_bubble
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let spec = crate::overlay::phase2::BubblePushSpec {
+                id: req.id.clone(),
+                title: req.title.clone(),
+                body,
+                tone: req.tone,
+                owner_id: Some(owner_id.clone()),
+                agent_label: dispatcher.active_model_label(),
+                status: if req.wait_reply {
+                    crate::overlay::phase2::BubbleAgentStatus::Waiting
+                } else {
+                    crate::overlay::phase2::BubbleAgentStatus::Active
+                },
+                parent_app_pid: dispatcher.parent_app.as_ref().map(|(pid, _)| *pid),
+                parent_app_name: dispatcher.parent_app.as_ref().map(|(_, name)| name.clone()),
+                reply_hook: dispatcher.reply_hook.clone(),
+            };
+            let (pushed_id, bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::push_bubble_spec_at(sock_path, spec.clone()) {
+                        Ok((pushed_id, list)) => (pushed_id, list, true),
+                        Err(_) => {
+                            let mut store = MCP_BUBBLES.lock().unwrap();
+                            let pushed = store.push_owned(spec);
+                            let list = store.list();
+                            if dispatcher.use_hud_session {
+                                crate::overlay::sync_live_bubbles(&list);
+                            }
+                            (pushed.map(|b| b.id), list, false)
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    let mut store = MCP_BUBBLES.lock().unwrap();
+                    let pushed = store.push_owned(spec);
+                    (pushed.map(|b| b.id), store.list(), false)
+                }
             } else {
                 let mut store = MCP_BUBBLES.lock().unwrap();
-                store.push(req.id, req.title, body, req.tone);
+                let pushed = store.push_owned(spec);
                 let list = store.list();
-                if use_hud_session {
+                if dispatcher.use_hud_session {
                     crate::overlay::sync_live_bubbles(&list);
                 }
-                (list, false)
+                (pushed.map(|b| b.id), list, false)
+            };
+
+            let mut payload = json!({
+                "owner_id": owner_id,
+                "bubble_id": pushed_id,
+                "bubbles": bubbles,
+                "count": bubbles.len(),
+                "hud_session": hud_session,
+            });
+
+            if req.wait_reply
+                && let Some(ref bid) = pushed_id
+            {
+                if hud_session && let Some(ref sock_path) = sock {
+                    #[cfg(unix)]
+                    {
+                        match crate::hud_session::wait_bubble_reply_at(
+                            sock_path,
+                            owner_id.clone(),
+                            bid.clone(),
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok((reply, timed_out)) => {
+                                payload["reply"] = json!(reply);
+                                payload["timed_out"] = json!(timed_out);
+                            }
+                            Err(err) => {
+                                return Err(error(-32000, err.to_string()));
+                            }
+                        }
+                    }
+                } else {
+                    let reply = MCP_BUBBLES
+                        .lock()
+                        .unwrap()
+                        .take_replies(&owner_id, Some(bid))
+                        .into_iter()
+                        .next();
+                    payload["timed_out"] = json!(reply.is_none());
+                    payload["reply"] = json!(reply);
+                }
+            }
+            Ok(tool_result(payload, false))
+        }
+        "wait_reply" => {
+            let bid = req
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(-32602, "Missing id for overlay_bubble wait_reply"))?
+                .to_owned();
+            if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::wait_bubble_reply_at(
+                        sock_path,
+                        owner_id.clone(),
+                        bid.clone(),
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok((reply, timed_out)) => Ok(tool_result(
+                            json!({
+                                "owner_id": owner_id,
+                                "bubble_id": bid,
+                                "reply": reply,
+                                "timed_out": timed_out,
+                                "hud_session": true,
+                            }),
+                            false,
+                        )),
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            Err(error(-32602, err.to_string()))
+                        }
+                        Err(err) => Err(error(-32000, err.to_string())),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    Err(error(-32000, "hud-session unavailable on this OS"))
+                }
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store
+                    .verify_owner(&bid, &owner_id)
+                    .map_err(|m| error(-32602, m))?;
+                let reply = store
+                    .take_replies(&owner_id, Some(&bid))
+                    .into_iter()
+                    .next();
+                Ok(tool_result(
+                    json!({
+                        "owner_id": owner_id,
+                        "bubble_id": bid,
+                        "timed_out": reply.is_none(),
+                        "reply": reply,
+                        "hud_session": false,
+                    }),
+                    false,
+                ))
             }
         }
-        "dismiss" => {
-            if use_hud_session
-                && let Some(list) = crate::hud_session::dismiss_bubble_default(req.id.clone())
-            {
-                (list, true)
-            } else {
-                let mut store = MCP_BUBBLES.lock().unwrap();
-                store.dismiss(req.id.as_deref());
-                let list = store.list();
-                if use_hud_session {
-                    crate::overlay::sync_live_bubbles(&list);
-                }
-                (list, false)
-            }
+        "take_replies" => {
+            let replies = dispatcher.take_pending_user_replies(req.id);
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "replies": replies,
+                    "count": replies.len(),
+                    "hud_session": sock.is_some(),
+                }),
+                false,
+            ))
         }
-        "clear" => {
-            if use_hud_session && let Some(list) = crate::hud_session::dismiss_bubble_default(None)
-            {
-                (list, true)
+        "dismiss" | "clear" => {
+            let target_id = if req.action == "clear" { None } else { req.id };
+            let (bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::dismiss_bubble_owned_at(
+                        sock_path,
+                        target_id.clone(),
+                        Some(owner_id.clone()),
+                    ) {
+                        Ok(list) => (list, true),
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            return Err(error(-32602, err.to_string()));
+                        }
+                        Err(_) => {
+                            let mut store = MCP_BUBBLES.lock().unwrap();
+                            store
+                                .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                                .map_err(|m| error(-32602, m))?;
+                            (store.list(), false)
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    let mut store = MCP_BUBBLES.lock().unwrap();
+                    store
+                        .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                        .map_err(|m| error(-32602, m))?;
+                    (store.list(), false)
+                }
             } else {
                 let mut store = MCP_BUBBLES.lock().unwrap();
-                store.dismiss(None);
+                store
+                    .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                    .map_err(|m| error(-32602, m))?;
                 let list = store.list();
-                if use_hud_session {
+                if dispatcher.use_hud_session {
                     crate::overlay::sync_live_bubbles(&list);
                 }
                 (list, false)
-            }
+            };
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "bubbles": bubbles,
+                    "count": bubbles.len(),
+                    "hud_session": hud_session,
+                }),
+                false,
+            ))
         }
         "list" => {
-            if use_hud_session && let Some(list) = crate::hud_session::list_bubbles_default() {
-                (list, true)
+            let (bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::list_bubbles_at(sock_path) {
+                        Ok(list) => (list, true),
+                        Err(_) => (MCP_BUBBLES.lock().unwrap().list(), false),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    (MCP_BUBBLES.lock().unwrap().list(), false)
+                }
             } else {
                 (MCP_BUBBLES.lock().unwrap().list(), false)
-            }
+            };
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "bubbles": bubbles,
+                    "count": bubbles.len(),
+                    "hud_session": hud_session,
+                }),
+                false,
+            ))
         }
-        _ => return Err(error(-32602, "Invalid overlay_bubble action")),
-    };
-    Ok(tool_result(
-        json!({
-            "bubbles": bubbles,
-            "count": bubbles.len(),
-            "hud_session": hud_session,
-        }),
-        false,
-    ))
+        _ => Err(error(-32602, "Invalid overlay_bubble action")),
+    }
+}
+
+fn attach_pending_user_replies(
+    result: &mut Value,
+    replies: Vec<crate::overlay::phase2::BubbleReply>,
+) {
+    if replies.is_empty() {
+        return;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        if let Some(structured) = obj
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            structured.insert("user_replies".into(), json!(replies));
+        }
+        if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            let summary = replies
+                .iter()
+                .map(|r| format!("[bubble {}]: {}", r.bubble_id, r.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            content.push(json!({
+                "type": "text",
+                "text": format!("User replied via DeskDive bubble:\n{summary}")
+            }));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1432,7 +1776,12 @@ impl Dispatcher<'_> {
                 crate::overlay::ensure_live_hud_visible();
             }
         }
-        match name {
+        let skip_reply_piggyback = name == "overlay_bubble"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("take_replies" | "wait_reply")
+            );
+        let mut result = match name {
             "session_status" if args.get("get_result").is_some() => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1512,10 +1861,19 @@ impl Dispatcher<'_> {
             "overlay_agent_note" => handle_mcp_agent_note(args),
             "overlay_teleprompter" => handle_mcp_teleprompter(args),
             "overlay_window_attention" => handle_mcp_window_attention(args, self.use_hud_session),
-            "overlay_bubble" => handle_mcp_bubble(args, self.use_hud_session),
+            "overlay_bubble" => handle_mcp_bubble(self, args).await,
             "hud_progress" => handle_mcp_hud_progress(self, args),
             _ => Err(error(-32602, "Unknown tool")),
+        }?;
+        if !skip_reply_piggyback
+            && self
+                .has_pushed_bubble
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let replies = self.take_pending_user_replies(None);
+            attach_pending_user_replies(&mut result, replies);
         }
+        Ok(result)
     }
 }
 

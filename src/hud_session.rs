@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 pub const HUD_SOCKET_ENV: &str = "DESKDIVE_HUD_SOCKET";
 /// Environment variable disabling auto-spawn of the resident HUD host.
 pub const DISABLE_HUD_SESSION_ENV: &str = "DESKDIVE_DISABLE_HUD_SESSION";
+/// Optional generic reply hook (HTTP(S) URL or shell command receiving BubbleReply JSON on stdin)
+/// invoked when the user replies to a bubble while its originating agent is not actively waiting.
+pub const REPLY_HOOK_ENV: &str = "DESKDIVE_REPLY_HOOK";
 
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
@@ -151,11 +154,43 @@ pub enum HudSessionRequest {
         body: String,
         #[serde(default)]
         tone: phase2::BubbleTone,
+        #[serde(default)]
+        owner_id: Option<String>,
+        #[serde(default)]
+        agent_label: Option<String>,
+        #[serde(default)]
+        status: phase2::BubbleAgentStatus,
+        #[serde(default)]
+        parent_app_pid: Option<u32>,
+        #[serde(default)]
+        parent_app_name: Option<String>,
+        #[serde(default)]
+        reply_hook: Option<String>,
     },
     DismissBubble {
         id: Option<String>,
+        #[serde(default)]
+        owner_id: Option<String>,
     },
     ListBubbles,
+    SubmitBubbleReply {
+        bubble_id: String,
+        text: String,
+    },
+    WaitBubbleReply {
+        owner_id: String,
+        bubble_id: String,
+        timeout_ms: u64,
+    },
+    TakeBubbleReplies {
+        owner_id: String,
+        #[serde(default)]
+        bubble_id: Option<String>,
+    },
+    SetOwnerStatus {
+        owner_id: String,
+        status: phase2::BubbleAgentStatus,
+    },
     SetPaused {
         paused: bool,
         reason: Option<String>,
@@ -192,6 +227,15 @@ pub enum HudSessionResponse {
     },
     Bubbles {
         bubbles: Vec<phase2::MessageBubble>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pushed_id: Option<String>,
+    },
+    BubbleReply {
+        reply: Option<phase2::BubbleReply>,
+        timed_out: bool,
+    },
+    BubbleReplies {
+        replies: Vec<phase2::BubbleReply>,
     },
     Revoked,
     Error {
@@ -222,6 +266,7 @@ pub trait HudSessionHost: Send + Sync + 'static {
     fn set_active_model(&self, model: Option<String>);
     fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]);
     fn bind_bubble_dismiss(&self, _cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {}
+    fn bind_bubble_reply(&self, _cb: std::sync::Arc<dyn Fn(String, String) + Send + Sync>) {}
     fn emit_cue(&self, cue: HudSessionCue);
     fn dismiss(&self);
     fn hud_window_ids(&self) -> [u32; 3];
@@ -264,6 +309,10 @@ impl HudSessionHost for NativeHudSessionHost {
 
     fn bind_bubble_dismiss(&self, cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {
         crate::overlay::set_bubble_dismiss_handler(move |id| cb(id));
+    }
+
+    fn bind_bubble_reply(&self, cb: std::sync::Arc<dyn Fn(String, String) + Send + Sync>) {
+        crate::overlay::set_bubble_reply_handler(move |id, text| cb(id, text));
     }
 
     fn emit_cue(&self, cue: HudSessionCue) {
@@ -478,12 +527,123 @@ impl SessionState {
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
+    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
-    use tokio::sync::{Mutex, watch};
+    use tokio::sync::{Mutex, oneshot, watch};
+
+    type ReplyWaiterMap = Arc<StdMutex<HashMap<String, Vec<oneshot::Sender<phase2::BubbleReply>>>>>;
+
+    async fn send_async(
+        path: &Path,
+        request: &HudSessionRequest,
+        timeout: Duration,
+    ) -> io::Result<HudSessionResponse> {
+        let mut stream = tokio::time::timeout(timeout, UnixStream::connect(path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hud-session connect timed out"))??;
+        let json = serde_json::to_vec(request)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        tokio::time::timeout(timeout, async {
+            stream.write_all(&(json.len() as u32).to_be_bytes()).await?;
+            stream.write_all(&json).await?;
+            stream.flush().await?;
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid hud-session response length",
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await?;
+            serde_json::from_slice(&buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hud-session request timed out"))?
+    }
+
+    fn spawn_reply_hook(hook: String, reply: phase2::BubbleReply) {
+        tokio::spawn(async move {
+            let trimmed = hook.trim().to_owned();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                {
+                    let _ = client.post(&trimmed).json(&reply).send().await;
+                }
+                return;
+            }
+            let Ok(payload) = serde_json::to_vec(&reply) else {
+                return;
+            };
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &trimmed])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&payload).await;
+                    let _ = stdin.shutdown().await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            }
+        });
+    }
+
+    async fn dispatch_bubble_reply(
+        state: &Arc<Mutex<SessionState>>,
+        waiters: &ReplyWaiterMap,
+        host: &Arc<dyn HudSessionHost>,
+        bubble_id: String,
+        text: String,
+    ) -> Option<phase2::BubbleReply> {
+        let target = bubble_id.trim().to_owned();
+        if target.is_empty() || text.trim().is_empty() {
+            return None;
+        }
+        let live_senders: Vec<oneshot::Sender<phase2::BubbleReply>> = {
+            let mut map = waiters.lock().unwrap();
+            map.remove(&target)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tx| !tx.is_closed())
+                .collect()
+        };
+        let has_waiter = !live_senders.is_empty();
+        let (reply, hook, bubbles) = {
+            let mut s = state.lock().await;
+            let Some((reply, hook)) = s.bubbles.submit_reply(&target, &text, has_waiter) else {
+                return None;
+            };
+            if has_waiter {
+                s.bubbles
+                    .set_bubble_status(&target, None, phase2::BubbleAgentStatus::Active);
+            }
+            (reply, hook, s.bubbles.list())
+        };
+        host.sync_bubbles(&bubbles);
+        if has_waiter {
+            for tx in live_senders {
+                let _ = tx.send(reply.clone());
+            }
+        } else if let Some(hook) = hook {
+            spawn_reply_hook(hook, reply.clone());
+        }
+        Some(reply)
+    }
 
     fn ensure_parent_dir(path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -608,6 +768,7 @@ mod unix_impl {
         let _guard = SocketGuard(socket_path);
 
         let state = Arc::new(Mutex::new(SessionState::new()));
+        let reply_waiters: ReplyWaiterMap = Arc::new(StdMutex::new(HashMap::new()));
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         // Keep hud-session's bubble store synchronized when the user clicks × or
@@ -619,6 +780,23 @@ mod unix_impl {
                 let state = state_for_dismiss.clone();
                 rt_handle.spawn(async move {
                     state.lock().await.bubbles.dismiss(id.as_deref());
+                });
+            }));
+        }
+
+        // Route replies typed into native macOS bubbles directly through the exact same
+        // serialized dispatcher used by SubmitBubbleReply IPC.
+        {
+            let state_for_reply = state.clone();
+            let waiters_for_reply = reply_waiters.clone();
+            let host_for_reply = host.clone();
+            let rt_handle = tokio::runtime::Handle::current();
+            host.bind_bubble_reply(Arc::new(move |bubble_id, text| {
+                let state = state_for_reply.clone();
+                let waiters = waiters_for_reply.clone();
+                let host = host_for_reply.clone();
+                rt_handle.spawn(async move {
+                    let _ = dispatch_bubble_reply(&state, &waiters, &host, bubble_id, text).await;
                 });
             }));
         }
@@ -661,8 +839,10 @@ mod unix_impl {
                         continue;
                     };
                     let state = state.clone();
+                    let reply_waiters = reply_waiters.clone();
                     let host = host.clone();
                     let stop_tx = stop_tx.clone();
+                    let mut conn_stop_rx = stop_rx.clone();
                     tokio::spawn(async move {
                         let Ok(req) = read_request(&mut stream).await else {
                             return;
@@ -795,39 +975,254 @@ mod unix_impl {
                                 host.set_active_model(normalized);
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
-                            HudSessionRequest::PushBubble { id, title, body, tone } => {
-                                let bubbles = {
+                            HudSessionRequest::PushBubble {
+                                id,
+                                title,
+                                body,
+                                tone,
+                                owner_id,
+                                agent_label,
+                                status,
+                                parent_app_pid,
+                                parent_app_name,
+                                reply_hook,
+                            } => {
+                                let (pushed_id, bubbles) = {
                                     let mut s = state.lock().await;
-                                    s.bubbles.push(id, title, body, tone);
-                                    s.bubbles.list()
+                                    let pushed = s.bubbles.push_owned(phase2::BubblePushSpec {
+                                        id,
+                                        title,
+                                        body,
+                                        tone,
+                                        owner_id,
+                                        agent_label,
+                                        status,
+                                        parent_app_pid,
+                                        parent_app_name,
+                                        reply_hook,
+                                    });
+                                    (pushed.map(|b| b.id), s.bubbles.list())
                                 };
                                 host.sync_bubbles(&bubbles);
                                 let _ = write_response(
                                     &mut stream,
-                                    &HudSessionResponse::Bubbles { bubbles },
+                                    &HudSessionResponse::Bubbles { bubbles, pushed_id },
                                     None,
                                 )
                                 .await;
                             }
-                            HudSessionRequest::DismissBubble { id } => {
-                                let bubbles = {
+                            HudSessionRequest::DismissBubble { id, owner_id } => {
+                                let res = {
                                     let mut s = state.lock().await;
-                                    s.bubbles.dismiss(id.as_deref());
-                                    s.bubbles.list()
+                                    s.bubbles
+                                        .dismiss_owned(id.as_deref(), owner_id.as_deref())
+                                        .map(|_| s.bubbles.list())
                                 };
-                                host.sync_bubbles(&bubbles);
-                                let _ = write_response(
-                                    &mut stream,
-                                    &HudSessionResponse::Bubbles { bubbles },
-                                    None,
-                                )
-                                .await;
+                                match res {
+                                    Ok(bubbles) => {
+                                        host.sync_bubbles(&bubbles);
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::Bubbles {
+                                                bubbles,
+                                                pushed_id: None,
+                                            },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    Err(message) => {
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::Error { message },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                             HudSessionRequest::ListBubbles => {
                                 let bubbles = state.lock().await.bubbles.list();
                                 let _ = write_response(
                                     &mut stream,
-                                    &HudSessionResponse::Bubbles { bubbles },
+                                    &HudSessionResponse::Bubbles {
+                                        bubbles,
+                                        pushed_id: None,
+                                    },
+                                    None,
+                                )
+                                .await;
+                            }
+                            HudSessionRequest::SubmitBubbleReply { bubble_id, text } => {
+                                let reply = dispatch_bubble_reply(
+                                    &state,
+                                    &reply_waiters,
+                                    &host,
+                                    bubble_id,
+                                    text,
+                                )
+                                .await;
+                                match reply {
+                                    Some(reply) => {
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::BubbleReply {
+                                                reply: Some(reply),
+                                                timed_out: false,
+                                            },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::Error {
+                                                message: "Unknown bubble or empty reply".into(),
+                                            },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            HudSessionRequest::WaitBubbleReply {
+                                owner_id,
+                                bubble_id,
+                                timeout_ms,
+                            } => {
+                                let target = bubble_id.trim().to_owned();
+                                let prep = {
+                                    let mut s = state.lock().await;
+                                    if let Err(message) = s.bubbles.verify_owner(&target, &owner_id)
+                                    {
+                                        Err(message)
+                                    } else {
+                                        let queued = s
+                                            .bubbles
+                                            .take_replies(&owner_id, Some(&target));
+                                        if let Some(reply) = queued.into_iter().next() {
+                                            let changed = s.bubbles.set_bubble_status(
+                                                &target,
+                                                Some(&owner_id),
+                                                phase2::BubbleAgentStatus::Active,
+                                            );
+                                            let sync = changed.then(|| s.bubbles.list());
+                                            Ok((Some(reply), None, sync))
+                                        } else {
+                                            let (tx, rx) = oneshot::channel();
+                                            reply_waiters
+                                                .lock()
+                                                .unwrap()
+                                                .entry(target.clone())
+                                                .or_default()
+                                                .push(tx);
+                                            s.bubbles.set_bubble_status(
+                                                &target,
+                                                Some(&owner_id),
+                                                phase2::BubbleAgentStatus::Waiting,
+                                            );
+                                            Ok((None, Some(rx), Some(s.bubbles.list())))
+                                        }
+                                    }
+                                };
+                                match prep {
+                                    Err(message) => {
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::Error { message },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    Ok((Some(reply), _, sync)) => {
+                                        if let Some(bubbles) = sync {
+                                            host.sync_bubbles(&bubbles);
+                                        }
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::BubbleReply {
+                                                reply: Some(reply),
+                                                timed_out: false,
+                                            },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    Ok((None, Some(rx), bubbles)) => {
+                                        if let Some(bubbles) = bubbles {
+                                            host.sync_bubbles(&bubbles);
+                                        }
+                                        let wait = Duration::from_millis(timeout_ms.clamp(10, 600_000));
+                                        let outcome = tokio::select! {
+                                            res = rx => res.ok(),
+                                            _ = tokio::time::sleep(wait) => None,
+                                            _ = conn_stop_rx.changed() => None,
+                                        };
+                                        if outcome.is_none() {
+                                            {
+                                                let mut map = reply_waiters.lock().unwrap();
+                                                if let Some(list) = map.get_mut(&target) {
+                                                    list.retain(|tx| !tx.is_closed());
+                                                    if list.is_empty() {
+                                                        map.remove(&target);
+                                                    }
+                                                }
+                                            }
+                                            let bubbles = {
+                                                let mut s = state.lock().await;
+                                                s.bubbles.set_bubble_status(
+                                                    &target,
+                                                    Some(&owner_id),
+                                                    phase2::BubbleAgentStatus::Active,
+                                                );
+                                                s.bubbles.list()
+                                            };
+                                            host.sync_bubbles(&bubbles);
+                                        }
+                                        let _ = write_response(
+                                            &mut stream,
+                                            &HudSessionResponse::BubbleReply {
+                                                timed_out: outcome.is_none(),
+                                                reply: outcome,
+                                            },
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    Ok((None, None, _)) => {}
+                                }
+                            }
+                            HudSessionRequest::TakeBubbleReplies {
+                                owner_id,
+                                bubble_id,
+                            } => {
+                                let replies = {
+                                    let mut s = state.lock().await;
+                                    s.bubbles.take_replies(&owner_id, bubble_id.as_deref())
+                                };
+                                let _ = write_response(
+                                    &mut stream,
+                                    &HudSessionResponse::BubbleReplies { replies },
+                                    None,
+                                )
+                                .await;
+                            }
+                            HudSessionRequest::SetOwnerStatus { owner_id, status } => {
+                                let (changed, bubbles) = {
+                                    let mut s = state.lock().await;
+                                    let changed = s.bubbles.set_owner_status(&owner_id, status);
+                                    (changed, s.bubbles.list())
+                                };
+                                if changed {
+                                    host.sync_bubbles(&bubbles);
+                                }
+                                let _ = write_response(
+                                    &mut stream,
+                                    &HudSessionResponse::Bubbles {
+                                        bubbles,
+                                        pushed_id: None,
+                                    },
                                     None,
                                 )
                                 .await;
@@ -965,6 +1360,37 @@ mod unix_impl {
         }
     }
 
+    pub fn push_bubble_spec_at(
+        path: &Path,
+        spec: phase2::BubblePushSpec,
+    ) -> io::Result<(Option<String>, Vec<phase2::MessageBubble>)> {
+        match send_sync(
+            path,
+            &HudSessionRequest::PushBubble {
+                id: spec.id,
+                title: spec.title,
+                body: spec.body,
+                tone: spec.tone,
+                owner_id: spec.owner_id,
+                agent_label: spec.agent_label,
+                status: spec.status,
+                parent_app_pid: spec.parent_app_pid,
+                parent_app_name: spec.parent_app_name,
+                reply_hook: spec.reply_hook,
+            },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Bubbles { bubbles, pushed_id }, _) => Ok((pushed_id, bubbles)),
+            (HudSessionResponse::Error { message }, _) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                message,
+            )),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected push_bubble reply: {other:?}"
+            ))),
+        }
+    }
+
     pub fn push_bubble_at(
         path: &Path,
         id: Option<String>,
@@ -972,19 +1398,36 @@ mod unix_impl {
         body: String,
         tone: phase2::BubbleTone,
     ) -> io::Result<Vec<phase2::MessageBubble>> {
-        match send_sync(
+        push_bubble_spec_at(
             path,
-            &HudSessionRequest::PushBubble {
+            phase2::BubblePushSpec {
                 id,
                 title,
                 body,
                 tone,
+                ..Default::default()
             },
+        )
+        .map(|(_, bubbles)| bubbles)
+    }
+
+    pub fn dismiss_bubble_owned_at(
+        path: &Path,
+        id: Option<String>,
+        owner_id: Option<String>,
+    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::DismissBubble { id, owner_id },
             Duration::from_millis(500),
         )? {
-            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
+            (HudSessionResponse::Bubbles { bubbles, .. }, _) => Ok(bubbles),
+            (HudSessionResponse::Error { message }, _) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                message,
+            )),
             (other, _) => Err(io::Error::other(format!(
-                "unexpected push_bubble reply: {other:?}"
+                "unexpected dismiss_bubble reply: {other:?}"
             ))),
         }
     }
@@ -993,16 +1436,7 @@ mod unix_impl {
         path: &Path,
         id: Option<String>,
     ) -> io::Result<Vec<phase2::MessageBubble>> {
-        match send_sync(
-            path,
-            &HudSessionRequest::DismissBubble { id },
-            Duration::from_millis(500),
-        )? {
-            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
-            (other, _) => Err(io::Error::other(format!(
-                "unexpected dismiss_bubble reply: {other:?}"
-            ))),
-        }
+        dismiss_bubble_owned_at(path, id, None)
     }
 
     pub fn list_bubbles_at(path: &Path) -> io::Result<Vec<phase2::MessageBubble>> {
@@ -1011,9 +1445,101 @@ mod unix_impl {
             &HudSessionRequest::ListBubbles,
             Duration::from_millis(500),
         )? {
-            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
+            (HudSessionResponse::Bubbles { bubbles, .. }, _) => Ok(bubbles),
             (other, _) => Err(io::Error::other(format!(
                 "unexpected list_bubbles reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn submit_bubble_reply_at(
+        path: &Path,
+        bubble_id: String,
+        text: String,
+    ) -> io::Result<phase2::BubbleReply> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SubmitBubbleReply { bubble_id, text },
+            Duration::from_millis(500),
+        )? {
+            (
+                HudSessionResponse::BubbleReply {
+                    reply: Some(reply), ..
+                },
+                _,
+            ) => Ok(reply),
+            (HudSessionResponse::Error { message }, _) => {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected submit_bubble_reply reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn wait_bubble_reply_at(
+        path: &Path,
+        owner_id: String,
+        bubble_id: String,
+        timeout: Duration,
+    ) -> io::Result<(Option<phase2::BubbleReply>, bool)> {
+        let timeout_ms = timeout.as_millis().clamp(10, 600_000) as u64;
+        let ipc_timeout = Duration::from_millis(timeout_ms + 2_000);
+        match send_async(
+            path,
+            &HudSessionRequest::WaitBubbleReply {
+                owner_id,
+                bubble_id,
+                timeout_ms,
+            },
+            ipc_timeout,
+        )
+        .await?
+        {
+            HudSessionResponse::BubbleReply { reply, timed_out } => Ok((reply, timed_out)),
+            HudSessionResponse::Error { message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                message,
+            )),
+            other => Err(io::Error::other(format!(
+                "unexpected wait_bubble_reply reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn take_bubble_replies_at(
+        path: &Path,
+        owner_id: String,
+        bubble_id: Option<String>,
+    ) -> io::Result<Vec<phase2::BubbleReply>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::TakeBubbleReplies {
+                owner_id,
+                bubble_id,
+            },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::BubbleReplies { replies }, _) => Ok(replies),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected take_bubble_replies reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_owner_status_at(
+        path: &Path,
+        owner_id: String,
+        status: phase2::BubbleAgentStatus,
+    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetOwnerStatus { owner_id, status },
+            Duration::from_millis(400),
+        )? {
+            (HudSessionResponse::Bubbles { bubbles, .. }, _) => Ok(bubbles),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_owner_status reply: {other:?}"
             ))),
         }
     }
@@ -1319,25 +1845,49 @@ mod unix_impl {
             .is_some()
     }
 
+    pub fn push_bubble_spec_default(
+        spec: phase2::BubblePushSpec,
+    ) -> Option<(Option<String>, Vec<phase2::MessageBubble>)> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        push_bubble_spec_at(&path, spec).ok()
+    }
+
     pub fn push_bubble_default(
         id: Option<String>,
         title: Option<String>,
         body: String,
         tone: phase2::BubbleTone,
     ) -> Option<Vec<phase2::MessageBubble>> {
+        push_bubble_spec_default(phase2::BubblePushSpec {
+            id,
+            title,
+            body,
+            tone,
+            ..Default::default()
+        })
+        .map(|(_, list)| list)
+    }
+
+    pub fn dismiss_bubble_owned_default(
+        id: Option<String>,
+        owner_id: Option<String>,
+    ) -> Option<Result<Vec<phase2::MessageBubble>, String>> {
         if !is_socket_available() {
             return None;
         }
         let path = default_socket_path().ok()?;
-        push_bubble_at(&path, id, title, body, tone).ok()
+        match dismiss_bubble_owned_at(&path, id, owner_id) {
+            Ok(list) => Some(Ok(list)),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(Err(e.to_string())),
+            Err(_) => None,
+        }
     }
 
     pub fn dismiss_bubble_default(id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
-        if !is_socket_available() {
-            return None;
-        }
-        let path = default_socket_path().ok()?;
-        dismiss_bubble_at(&path, id).ok()
+        dismiss_bubble_owned_default(id, None).and_then(Result::ok)
     }
 
     pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
@@ -1346,6 +1896,46 @@ mod unix_impl {
         }
         let path = default_socket_path().ok()?;
         list_bubbles_at(&path).ok()
+    }
+
+    pub async fn wait_bubble_reply_default(
+        owner_id: String,
+        bubble_id: String,
+        timeout: Duration,
+    ) -> Option<Result<(Option<phase2::BubbleReply>, bool), String>> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        match wait_bubble_reply_at(&path, owner_id, bubble_id, timeout).await {
+            Ok(pair) => Some(Ok(pair)),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(Err(e.to_string())),
+            Err(_) => None,
+        }
+    }
+
+    pub fn take_bubble_replies_default(
+        owner_id: String,
+        bubble_id: Option<String>,
+    ) -> Option<Vec<phase2::BubbleReply>> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        take_bubble_replies_at(&path, owner_id, bubble_id).ok()
+    }
+
+    pub fn set_owner_status_default(
+        owner_id: String,
+        status: phase2::BubbleAgentStatus,
+    ) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
+        default_socket_path()
+            .ok()
+            .and_then(|p| set_owner_status_at(&p, owner_id, status).ok())
+            .is_some()
     }
 
     pub fn notify_paused_default(paused: bool, reason: Option<String>) -> bool {
@@ -1466,6 +2056,11 @@ mod fallback_impl {
     pub fn notify_model_default(_model: Option<String>) -> bool {
         false
     }
+    pub fn push_bubble_spec_default(
+        _spec: phase2::BubblePushSpec,
+    ) -> Option<(Option<String>, Vec<phase2::MessageBubble>)> {
+        None
+    }
     pub fn push_bubble_default(
         _id: Option<String>,
         _title: Option<String>,
@@ -1474,11 +2069,36 @@ mod fallback_impl {
     ) -> Option<Vec<phase2::MessageBubble>> {
         None
     }
+    pub fn dismiss_bubble_owned_default(
+        _id: Option<String>,
+        _owner_id: Option<String>,
+    ) -> Option<Result<Vec<phase2::MessageBubble>, String>> {
+        None
+    }
     pub fn dismiss_bubble_default(_id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
         None
     }
     pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
         None
+    }
+    pub async fn wait_bubble_reply_default(
+        _owner_id: String,
+        _bubble_id: String,
+        _timeout: Duration,
+    ) -> Option<Result<(Option<phase2::BubbleReply>, bool), String>> {
+        None
+    }
+    pub fn take_bubble_replies_default(
+        _owner_id: String,
+        _bubble_id: Option<String>,
+    ) -> Option<Vec<phase2::BubbleReply>> {
+        None
+    }
+    pub fn set_owner_status_default(
+        _owner_id: String,
+        _status: phase2::BubbleAgentStatus,
+    ) -> bool {
+        false
     }
     pub fn notify_paused_default(_paused: bool, _reason: Option<String>) -> bool {
         false
@@ -1520,6 +2140,7 @@ mod tests {
         attentions: StdMutex<Vec<Option<phase2::WindowAttention>>>,
         models: StdMutex<Vec<Option<String>>>,
         bubble_snapshots: StdMutex<Vec<Vec<phase2::MessageBubble>>>,
+        reply_cb: StdMutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
         cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
         stream_stopped: AtomicBool,
@@ -1536,6 +2157,7 @@ mod tests {
                 attentions: StdMutex::new(Vec::new()),
                 models: StdMutex::new(Vec::new()),
                 bubble_snapshots: StdMutex::new(Vec::new()),
+                reply_cb: StdMutex::new(None),
                 cues: StdMutex::new(Vec::new()),
                 dismissed: AtomicBool::new(false),
                 stream_stopped: AtomicBool::new(false),
@@ -1571,6 +2193,9 @@ mod tests {
         }
         fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
             self.bubble_snapshots.lock().unwrap().push(bubbles.to_vec());
+        }
+        fn bind_bubble_reply(&self, cb: Arc<dyn Fn(String, String) + Send + Sync>) {
+            *self.reply_cb.lock().unwrap() = Some(cb);
         }
         fn emit_cue(&self, cue: HudSessionCue) {
             self.cues.lock().unwrap().push(cue);
@@ -1883,6 +2508,189 @@ mod tests {
             format_active_model(None, Some("Antigravity")).as_deref(),
             Some("Antigravity")
         );
+
+        assert!(revoke_at(&sock).expect("revoke"));
+        server.await.expect("server join").expect("server ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_agent_concurrent_bubbles_owner_isolation_and_reply_routing() {
+        let (dir, sock) = temp_sock("multi-agent-replies");
+        let host = Arc::new(FakeHudHost::new());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), rx));
+
+        for _ in 0..40 {
+            if ping_at(&sock).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 1. Concurrent pushes from 3 agents, with agent-a and agent-b both requesting id="shared".
+        let s1 = sock.clone();
+        let s2 = sock.clone();
+        let s3 = sock.clone();
+        let (r_a, r_b, r_c) = tokio::join!(
+            tokio::task::spawn_blocking(move || {
+                push_bubble_spec_at(
+                    &s1,
+                    phase2::BubblePushSpec {
+                        id: Some("shared".into()),
+                        title: Some("Tuile".into()),
+                        body: "Approve merge?".into(),
+                        tone: phase2::BubbleTone::Attention,
+                        owner_id: Some("agent-a".into()),
+                        agent_label: Some("Gemini Neon High · Antigravity".into()),
+                        ..Default::default()
+                    },
+                )
+            }),
+            tokio::task::spawn_blocking(move || {
+                push_bubble_spec_at(
+                    &s2,
+                    phase2::BubblePushSpec {
+                        id: Some("shared".into()),
+                        title: Some("Mail".into()),
+                        body: "Send draft?".into(),
+                        tone: phase2::BubbleTone::Info,
+                        owner_id: Some("agent-b".into()),
+                        agent_label: Some("GPT-5.4 · Codex".into()),
+                        ..Default::default()
+                    },
+                )
+            }),
+            tokio::task::spawn_blocking(move || {
+                push_bubble_spec_at(
+                    &s3,
+                    phase2::BubblePushSpec {
+                        id: None,
+                        title: Some("Safari".into()),
+                        body: "Sign in needed".into(),
+                        tone: phase2::BubbleTone::Urgent,
+                        owner_id: Some("agent-c".into()),
+                        agent_label: Some("Claude Opus · Claude Code".into()),
+                        ..Default::default()
+                    },
+                )
+            }),
+        );
+        let id_a = r_a.unwrap().unwrap().0.expect("id_a");
+        let id_b = r_b.unwrap().unwrap().0.expect("id_b");
+        let id_c = r_c.unwrap().unwrap().0.expect("id_c");
+        assert_ne!(id_a, id_b, "cross-agent ID collision must be disambiguated");
+        assert_ne!(id_a, id_c);
+        assert_ne!(id_b, id_c);
+        assert_eq!(list_bubbles_at(&sock).unwrap().len(), 3);
+
+        // 2. Owner isolation: agent-b cannot dismiss or wait on agent-a's bubble.
+        let cross_dismiss = dismiss_bubble_owned_at(&sock, Some(id_a.clone()), Some("agent-b".into()));
+        assert!(cross_dismiss.is_err(), "cross-owner dismiss must fail");
+        let cross_wait = wait_bubble_reply_at(
+            &sock,
+            "agent-b".into(),
+            id_a.clone(),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(cross_wait.is_err(), "cross-owner wait_reply must fail");
+
+        // Owner-scoped clear only deletes agent-b's bubble, leaving agent-a and agent-c untouched.
+        let after_clear_b = dismiss_bubble_owned_at(&sock, None, Some("agent-b".into())).unwrap();
+        assert_eq!(after_clear_b.len(), 2);
+        assert!(after_clear_b.iter().all(|b| b.owner_id.as_deref() != Some("agent-b")));
+
+        // 3. Blocking wait_reply on agent-a wakes immediately via native reply callback;
+        // non-waiting agent-c gets its reply queued without leaking to agent-a or agent-b.
+        let sock_wait = sock.clone();
+        let id_a_wait = id_a.clone();
+        let waiter = tokio::spawn(async move {
+            wait_bubble_reply_at(
+                &sock_wait,
+                "agent-a".into(),
+                id_a_wait,
+                Duration::from_secs(3),
+            )
+            .await
+        });
+
+        // Wait until hud-session flips agent-a's bubble to Waiting.
+        for _ in 0..40 {
+            let cur = list_bubbles_at(&sock).unwrap();
+            if cur
+                .iter()
+                .any(|b| b.id == id_a && b.status == phase2::BubbleAgentStatus::Waiting)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Fire the exact native UI callback for agent-a and IPC submit for agent-c.
+        let native_cb = host.reply_cb.lock().unwrap().clone().expect("reply_cb bound");
+        native_cb(id_a.clone(), "ship it!".into());
+        let queued_c = submit_bubble_reply_at(&sock, id_c.clone(), "hold on".into()).unwrap();
+        assert_eq!(queued_c.delivery.as_deref(), Some("queued"));
+
+        let (reply_a, timed_out) = waiter.await.unwrap().unwrap();
+        assert!(!timed_out);
+        let reply_a = reply_a.expect("agent-a received live reply");
+        assert_eq!(reply_a.text, "ship it!");
+        assert_eq!(reply_a.owner_id.as_deref(), Some("agent-a"));
+        assert_eq!(reply_a.delivery.as_deref(), Some("delivered_live"));
+
+        // Live-delivered reply must NOT be duplicated in pending_replies.
+        assert!(take_bubble_replies_at(&sock, "agent-a".into(), None).unwrap().is_empty());
+        assert!(take_bubble_replies_at(&sock, "agent-b".into(), None).unwrap().is_empty());
+        let drained_c = take_bubble_replies_at(&sock, "agent-c".into(), None).unwrap();
+        assert_eq!(drained_c.len(), 1);
+        assert_eq!(drained_c[0].text, "hold on");
+        assert!(take_bubble_replies_at(&sock, "agent-c".into(), None).unwrap().is_empty());
+
+        // 4. Generic DESKDIVE_REPLY_HOOK fires asynchronously when agent is idle.
+        let hook_out = dir.join("hook-reply.json");
+        let hook_cmd = format!("cat > {}", hook_out.display());
+        let (hook_bid, _) = push_bubble_spec_at(
+            &sock,
+            phase2::BubblePushSpec {
+                id: Some("idle-hook".into()),
+                title: Some("Idle Agent".into()),
+                body: "Finished task".into(),
+                owner_id: Some("agent-d".into()),
+                agent_label: Some("Worker D".into()),
+                reply_hook: Some(hook_cmd),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hook_bid = hook_bid.unwrap();
+        let after_idle =
+            set_owner_status_at(&sock, "agent-d".into(), phase2::BubbleAgentStatus::Idle).unwrap();
+        assert!(
+            after_idle
+                .iter()
+                .any(|b| b.id == hook_bid && b.status == phase2::BubbleAgentStatus::Idle)
+        );
+        let idle_reply =
+            submit_bubble_reply_at(&sock, hook_bid.clone(), "wake up please".into()).unwrap();
+        assert_eq!(idle_reply.delivery.as_deref(), Some("idle"));
+
+        let mut hook_json = String::new();
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&hook_out)
+                && !text.is_empty()
+            {
+                hook_json = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let parsed_hook: phase2::BubbleReply =
+            serde_json::from_str(&hook_json).expect("reply hook wrote BubbleReply JSON");
+        assert_eq!(parsed_hook.bubble_id, hook_bid);
+        assert_eq!(parsed_hook.owner_id.as_deref(), Some("agent-d"));
+        assert_eq!(parsed_hook.text, "wake up please");
 
         assert!(revoke_at(&sock).expect("revoke"));
         server.await.expect("server join").expect("server ok");
