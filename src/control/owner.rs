@@ -134,6 +134,7 @@ pub(super) struct Owner {
     motion: intervention::MotionWindow,
     takeover_until: Option<Instant>,
     auto_resume_at: Option<Instant>,
+    last_physical_input_at: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -335,6 +336,7 @@ impl Owner {
             motion: Default::default(),
             takeover_until: None,
             auto_resume_at: None,
+            last_physical_input_at: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -1680,6 +1682,25 @@ impl Owner {
 
     async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
         reply.still = ControlValidation::still_request(&update);
+        if let Some(idle_window) = self.config.auto_resume_on_user_idle
+            && effect(&update).is_actuation()
+        {
+            let now = Instant::now();
+            self.takeover_until = Some(now + Duration::from_secs(15));
+            if self.status.state == Ready
+                && let Some(last) = self.last_physical_input_at
+                && now.saturating_duration_since(last) < idle_window
+            {
+                self.auto_resume_at = Some(last + idle_window);
+                let _ = self.pause_for(PauseCause::PhysicalTakeover).await;
+                let _ = crate::hud_session::notify_paused_default(
+                    true,
+                    Some("Paused · You have control".into()),
+                );
+                self.respond(reply, Err(ControlError::Blocked(Paused)));
+                return;
+            }
+        }
         let from_brain = !reply.local() && !self.instant_turn && self.dialogue.is_some();
         if self.remote.active() && !reply.external && effect(&update).requires_execution_authority()
         {

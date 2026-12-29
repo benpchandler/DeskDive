@@ -412,6 +412,20 @@ impl Owner {
             InputKind::Scroll { .. } => "scroll",
             InputKind::Key { .. } => "keyboard",
         };
+        if physical
+            && match &event.kind {
+                InputKind::Key { pressed, .. } => *pressed,
+                InputKind::Button {
+                    pressed,
+                    on_overlay,
+                    ..
+                } => *pressed && !*on_overlay,
+                InputKind::Scroll { delta } => *delta != 0,
+                InputKind::Motion { .. } => true,
+            }
+        {
+            self.last_physical_input_at = Some(Instant::now());
+        }
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 let double = self

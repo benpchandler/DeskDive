@@ -148,7 +148,7 @@ impl TargetBinding {
         if self.anchor != sampled.map(|p| p.anchor)
             || region != sampled_region
             || original.foreground != live.foreground
-            || original.geometry != live.geometry
+            || (self.anchor.is_some() && original.geometry != live.geometry)
             || original.hit != live.hit
         {
             return Changed;

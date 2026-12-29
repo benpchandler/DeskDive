@@ -686,7 +686,7 @@ impl Owner {
                 ExternalRequest::Observe { .. } | ExternalRequest::Act { .. }
             )
         {
-            self.takeover_until = Some(now + Duration::from_secs(10));
+            self.takeover_until = Some(now + Duration::from_secs(15));
         }
         let route = match self.remote.registry.prepare(request, now) {
             Ok(route) => route,
