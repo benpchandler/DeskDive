@@ -957,7 +957,7 @@ impl Step {
             Update::Ready(Action::Scroll { .. }) => A::Scroll,
             Update::Ready(Action::Key { .. }) => A::Key,
             Update::Ready(Action::Text(_)) => A::Text,
-            Update::Ready(Action::Wait(_)) => A::Wait,
+            Update::Ready(Action::Wait(_) | Action::WaitUntil { .. }) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
             Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
                 "open_url" | "launch_app" => A::Launch,

@@ -198,6 +198,7 @@ impl SubmitOptions {
                         } | Action::Key { .. }
                             | Action::Text(_)
                             | Action::Wait(_)
+                            | Action::WaitUntil { .. }
                     ) | Update::Block(_)
                 )
         {

@@ -2,7 +2,7 @@ use super::*;
 use crate::telemetry::history::{HistoryDescriptor, HistorySteps};
 use std::collections::VecDeque;
 
-pub(super) const FRAME: Duration = Duration::from_millis(40);
+pub(super) const FRAME: Duration = Duration::from_millis(16);
 type Point = (i32, i32);
 const ACTION_TTL: Duration = Duration::from_secs(2);
 const TRAIL_LIFE: Duration = Duration::from_millis(1100);

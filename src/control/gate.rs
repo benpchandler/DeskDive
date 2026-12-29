@@ -316,6 +316,7 @@ pub(super) fn effect(update: &Update) -> Effect {
             | Action::Text(_) => Effect::DesktopInput,
             Action::Inspect { .. }
             | Action::Wait(_)
+            | Action::WaitUntil { .. }
             | Action::Stop
             | Action::Circle { .. }
             | Action::Box { .. }
@@ -452,6 +453,9 @@ pub(super) fn summary(update: &Update) -> String {
         Update::Block(block) => format!("Run {} steps", block.steps().len()),
         Update::Ready(Action::Key { chord }) => chord.join("+"),
         Update::Ready(Action::Wait(delay)) => format!("Wait {} ms", delay.as_millis()),
+        Update::Ready(Action::WaitUntil { max, .. }) => {
+            format!("Wait until ready (max {} ms)", max.as_millis())
+        }
         Update::Ready(Action::Text(text)) => format!("Type {text}"),
         Update::Ready(Action::Click {
             target: Target::Query(label),
@@ -586,7 +590,7 @@ pub(super) fn details(
             display: None,
             effect: None,
         },
-        Update::Ready(Action::Wait(delay)) => ReviewDetails {
+        Update::Ready(Action::Wait(delay) | Action::WaitUntil { max: delay, .. }) => ReviewDetails {
             action: ReviewAction::Wait {
                 ms: delay.as_millis() as u64,
             },

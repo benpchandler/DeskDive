@@ -1267,6 +1267,7 @@ impl<S: Surfaces> Hud<S> {
                 let now = Instant::now();
                 self.live = true;
                 self.retired = false;
+                let is_pointer = matches!(kind, HudCueKind::Pointer { .. });
                 if let HudCueKind::Pointer { at } = kind {
                     self.shared.trail.lock().unwrap().push_live(at, now);
                 } else {
@@ -1281,10 +1282,15 @@ impl<S: Surfaces> Hud<S> {
                         self.windows.supports_partial_canvas_updates(),
                     );
                 }
-                self.next_frame = now + FRAME;
-                if self.hidden == 0 {
-                    self.paint(now, false, false)?;
-                    self.set_mapped(true)?;
+                // Coalesce high-frequency pointer glide samples onto the 60fps FRAME cadence
+                // so rapid IPC bursts never stall the AppKit main thread with redundant draws;
+                // immediate events (Click/Target/Drag) paint right away.
+                if !is_pointer || now >= self.next_frame {
+                    self.next_frame = now + FRAME;
+                    if self.hidden == 0 {
+                        self.paint(now, false, false)?;
+                        self.set_mapped(true)?;
+                    }
                 }
                 Ok(())
             }

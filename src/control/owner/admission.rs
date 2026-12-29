@@ -37,6 +37,7 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Clear
             | Action::Stop
             | Action::Wait(_)
+            | Action::WaitUntil { .. }
             | Action::Key { .. }
             | Action::Text(_) => false,
         },
@@ -192,7 +193,9 @@ impl SafetyAdmission {
                 return Ok(AdmissionDecision::Block(denial.to_string()));
             }
             let action = match update {
-                Update::Ready(Action::Wait(delay)) => super::ResolvedAction::wait(&frame, *delay),
+                Update::Ready(Action::Wait(delay) | Action::WaitUntil { max: delay, .. }) => {
+                    super::ResolvedAction::wait(&frame, *delay)
+                }
                 _ => work.resolve(update, &frame, frame.bounds).await?,
             };
             return Ok(AdmissionDecision::Plan(action));

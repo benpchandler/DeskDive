@@ -250,6 +250,11 @@ pub trait DesktopBackend: Send + Sync {
         frame.active_window.as_ref().map(WindowIdentity::from)
     }
 
+    /// Lightweight live foreground window lookup (used by dynamic `wait_until` polling).
+    fn live_foreground(&self) -> Option<WindowIdentity> {
+        None
+    }
+
     fn hit_window(
         &self,
         _anchor: (i32, i32),

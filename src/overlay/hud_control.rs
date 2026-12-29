@@ -283,7 +283,9 @@ pub fn mcp_action_readout(action: &Action) -> (HudPhase, String, &'static str) {
             "Inspecting target…".into(),
             "DeskDive · Inspecting",
         ),
-        Action::Wait(_) => (HudPhase::Checking, "Waiting…".into(), "DeskDive · Checking"),
+        Action::Wait(_) | Action::WaitUntil { .. } => {
+            (HudPhase::Checking, "Waiting…".into(), "DeskDive · Checking")
+        }
         Action::Stop => (
             HudPhase::Checking,
             "Stopping…".into(),

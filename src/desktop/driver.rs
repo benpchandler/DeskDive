@@ -890,6 +890,10 @@ impl<D: Driver> DesktopBackend for D {
         self.hit_test(anchor, foreground)
     }
 
+    fn live_foreground(&self) -> Option<WindowIdentity> {
+        self.active_window(&[]).ok().flatten().map(|(_, id)| id)
+    }
+
     fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
         self.core()
             .history

@@ -1112,3 +1112,82 @@ mod still {
         assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
     }
 }
+
+#[tokio::test]
+async fn wait_until_exits_early_when_condition_is_satisfied() {
+    use deskdive::control::WaitCondition;
+    use deskdive::desktop::{FakeDesktop, WindowInfo};
+
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(FakeDesktop::default());
+    let tuile = WindowInfo {
+        id: "w-tuile".into(),
+        title: "tuile".into(),
+        app: Some("Tuile".into()),
+        bounds: None,
+        editable: Some(true),
+    };
+    desktop.set_active_window(Some(tuile.clone()));
+    let h = start_control(
+        ControlConfig {
+            action_block_enabled: true,
+            ..config()
+        },
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            motor: io.clone(),
+            speech: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Flip foreground from Tuile -> Mail after 60ms so FocusChanged wakes up early too.
+    let desktop_flip = desktop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        desktop_flip.set_active_window(Some(WindowInfo {
+            id: "w-mail".into(),
+            title: "New Message".into(),
+            app: Some("Mail".into()),
+            bounds: None,
+            editable: Some(true),
+        }));
+    });
+
+    // All three 2000ms-ceiling waits (total 6000ms if blind) must exit early (< 600ms).
+    let started = std::time::Instant::now();
+    let outcome = submit(
+        &h,
+        vec![
+            ActionBlockStep::WaitUntil {
+                ms: 2000,
+                until: WaitCondition::Editable,
+            },
+            ActionBlockStep::WaitUntil {
+                ms: 2000,
+                until: WaitCondition::App("Tuile".into()),
+            },
+            ActionBlockStep::WaitUntil {
+                ms: 2000,
+                until: WaitCondition::FocusChanged,
+            },
+        ],
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        outcome,
+        ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(600),
+        "wait_until should exit early once ready, took {elapsed:?}"
+    );
+}

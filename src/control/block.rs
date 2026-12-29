@@ -45,6 +45,18 @@ fn default_click_count() -> u8 {
     1
 }
 
+/// Dynamic readiness condition polled every 25 ms by `wait_until` (bounded by `ms`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Exit early as soon as the foreground window ID or PID changes.
+    FocusChanged,
+    /// Exit early as soon as AX confirms a clear (non-protected) focused input control.
+    Editable,
+    /// Exit early as soon as the foreground app name contains this case-insensitive substring.
+    App(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionBlockStep {
@@ -71,6 +83,10 @@ pub enum ActionBlockStep {
     Wait {
         ms: u64,
     },
+    WaitUntil {
+        ms: u64,
+        until: WaitCondition,
+    },
 }
 
 impl From<ActionBlockStep> for Action {
@@ -90,6 +106,10 @@ impl From<ActionBlockStep> for Action {
             ActionBlockStep::PressKey { chord } => Self::Key { chord },
             ActionBlockStep::Scroll { target, delta } => Self::Scroll { target, delta },
             ActionBlockStep::Wait { ms } => Self::Wait(Duration::from_millis(ms)),
+            ActionBlockStep::WaitUntil { ms, until } => Self::WaitUntil {
+                max: Duration::from_millis(ms),
+                until,
+            },
         }
     }
 }

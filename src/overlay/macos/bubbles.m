@@ -50,6 +50,17 @@ static NSColor *dd_tone_color(NSString *tone) {
     return [NSColor colorWithSRGBRed:0.06 green:0.73 blue:0.51 alpha:1.0];
 }
 
+// Brighter high-contrast title tint that stays vibrant and legible on the deep charcoal card.
+static NSColor *dd_tone_title_color(NSString *tone) {
+    if ([tone isEqualToString:@"attention"]) {
+        return [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.32 alpha:1.0];
+    }
+    if ([tone isEqualToString:@"urgent"]) {
+        return [NSColor colorWithSRGBRed:1.00 green:0.62 blue:0.62 alpha:1.0];
+    }
+    return [NSColor colorWithSRGBRed:0.30 green:0.92 blue:0.68 alpha:1.0];
+}
+
 @implementation DeskDiveBubblesController
 
 - (instancetype)init {
@@ -78,7 +89,9 @@ static NSColor *dd_tone_color(NSString *tone) {
         NSWindowCollectionBehaviorCanJoinAllSpaces
         | NSWindowCollectionBehaviorStationary
         | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    panel.sharingType = NSWindowSharingNone;
+    // Allow user Cmd+Shift+4 screenshots; DeskDive's own ScreenCaptureKit capture still
+    // excludes this panel cleanly via deskdive_bubbles_active_window_id().
+    panel.sharingType = NSWindowSharingReadOnly;
     panel.releasedWhenClosed = NO;
 
     container = [[NSView alloc] initWithFrame:frame];
@@ -150,9 +163,12 @@ static NSColor *dd_tone_color(NSString *tone) {
         clearAll.bezelStyle = NSBezelStyleInline;
         clearAll.bordered = NO;
         clearAll.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        clearAll.contentTintColor = [NSColor colorWithCalibratedWhite:0.92 alpha:0.92];
+        clearAll.contentTintColor = [NSColor colorWithCalibratedWhite:0.96 alpha:0.96];
         clearAll.wantsLayer = YES;
-        clearAll.layer.backgroundColor = [[NSColor colorWithCalibratedWhite:0.08 alpha:0.78] CGColor];
+        clearAll.layer.backgroundColor =
+            [[NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.11 alpha:0.92] CGColor];
+        clearAll.layer.borderWidth = 1.0;
+        clearAll.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.14] CGColor];
         clearAll.layer.cornerRadius = 9.0;
         clearAll.frame = NSMakeRect(cardW - 84.0, cursorY + 2.0, 84.0, 20.0);
         [container addSubview:clearAll];
@@ -169,6 +185,7 @@ static NSColor *dd_tone_color(NSString *tone) {
         NSString *body = [item[@"body"] isKindOfClass:[NSString class]] ? item[@"body"] : @"";
         NSString *tone = [item[@"tone"] isKindOfClass:[NSString class]] ? item[@"tone"] : @"info";
         NSColor *accent = dd_tone_color(tone);
+        NSColor *titleColor = dd_tone_title_color(tone);
 
         NSVisualEffectView *card = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, cursorY, cardW, h)];
         card.material = NSVisualEffectMaterialHUDWindow;
@@ -178,21 +195,29 @@ static NSColor *dd_tone_color(NSString *tone) {
         card.wantsLayer = YES;
         card.layer.cornerRadius = 14.0;
         card.layer.masksToBounds = YES;
-        card.layer.borderWidth = 1.0;
-        card.layer.borderColor = [[accent colorWithAlphaComponent:0.45] CGColor];
+        card.layer.borderWidth = 1.25;
+        card.layer.borderColor = [[accent colorWithAlphaComponent:0.72] CGColor];
         [container addSubview:card];
 
-        NSView *stripe = [[NSView alloc] initWithFrame:NSMakeRect(0, 8.0, 3.5, h - 16.0)];
+        // Deep charcoal scrim inside the glass card guarantees crisp contrast (>10:1)
+        // for vibrant goldenrod/emerald/coral titles regardless of wallpaper behind it.
+        NSView *scrim = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, cardW, h)];
+        scrim.wantsLayer = YES;
+        scrim.layer.backgroundColor =
+            [[NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.11 alpha:0.88] CGColor];
+        [card addSubview:scrim];
+
+        NSView *stripe = [[NSView alloc] initWithFrame:NSMakeRect(0, 8.0, 4.0, h - 16.0)];
         stripe.wantsLayer = YES;
         stripe.layer.backgroundColor = [accent CGColor];
-        stripe.layer.cornerRadius = 1.75;
+        stripe.layer.cornerRadius = 2.0;
         [card addSubview:stripe];
 
         CGFloat textTop = h - 10.0;
         if (title && title.length > 0) {
             NSTextField *tField = [NSTextField labelWithString:title];
             tField.font = titleFont;
-            tField.textColor = accent;
+            tField.textColor = titleColor;
             tField.lineBreakMode = NSLineBreakByTruncatingTail;
             tField.frame = NSMakeRect(padX, textTop - 17.0, textW, 17.0);
             [card addSubview:tField];

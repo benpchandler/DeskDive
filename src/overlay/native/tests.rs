@@ -1115,20 +1115,21 @@ async fn full_frame_surfaces_show_one_finite_ripple_without_following_pointer() 
     hud.windows.full_frames_only = true;
     show(&mut hud, PillState::Running);
     feedback(&hud, 7, 1, HudCueKind::Click { at: (-140, 200) });
-    for i in 0..22 {
-        hud.windows.pointer = Some((-20 - i, 210));
+    let active_frames = (900_u64 / FRAME.as_millis() as u64) as usize;
+    for i in 0..active_frames {
+        hud.windows.pointer = Some((-20 - i as i32, 210));
         tokio::time::advance(FRAME).await;
         hud.poll().unwrap();
     }
-    assert_eq!(hud.windows.uploads, 23);
-    assert_eq!(hud.windows.canvas_updates, 23);
+    assert_eq!(hud.windows.uploads, active_frames + 1);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 1);
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 24);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 2);
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 24);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 2);
 }
 
 #[test]

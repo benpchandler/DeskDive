@@ -139,6 +139,17 @@ impl ControlValidation {
                 tokio::time::Instant::now().checked_add(*delay).is_some(),
                 "Invalid wait",
             ),
+            Action::WaitUntil { max, until } => {
+                require(
+                    *max > std::time::Duration::ZERO
+                        && tokio::time::Instant::now().checked_add(*max).is_some(),
+                    "Invalid wait_until",
+                )?;
+                if let super::WaitCondition::App(name) = until {
+                    require(!name.trim().is_empty(), "wait_until.app must not be empty")?;
+                }
+                Ok(())
+            }
             Action::Inspect { target: None } | Action::Stop | Action::Clear => Ok(()),
         }
     }

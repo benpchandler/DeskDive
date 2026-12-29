@@ -294,6 +294,9 @@ impl DesktopBackend for ActionFeedback {
     fn window_identity(&self, frame: &Observation) -> Option<crate::desktop::WindowIdentity> {
         self.desktop.window_identity(frame)
     }
+    fn live_foreground(&self) -> Option<crate::desktop::WindowIdentity> {
+        self.desktop.live_foreground()
+    }
     fn hit_window(
         &self,
         point: (i32, i32),

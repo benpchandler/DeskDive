@@ -683,6 +683,12 @@ fn tools() -> Value {
             "label":label
         }
     });
+    let wait_until = json!({
+        "oneOf": [
+            {"type":"string","enum":["focus_changed","editable"]},
+            {"type":"object","required":["app"],"properties":{"app":text},"additionalProperties":false}
+        ]
+    });
     let block_step = json!({
         "type":"object",
         "minProperties":1,
@@ -694,7 +700,8 @@ fn tools() -> Value {
             "type_text":{"type":"object","required":["text"],"properties":{"text":text}},
             "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
-            "wait":{"type":"object","required":["ms"],"properties":{"ms":number}}
+            "wait":{"type":"object","required":["ms"],"properties":{"ms":number}},
+            "wait_until":{"type":"object","required":["ms","until"],"properties":{"ms":number,"until":wait_until},"additionalProperties":false,"description":"Poll every 25ms up to ms ceiling and exit the instant until ('focus_changed', 'editable', or {app: 'Name'}) is satisfied."}
         }
     });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,

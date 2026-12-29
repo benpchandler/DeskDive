@@ -1590,7 +1590,9 @@ impl Owner {
             && expected.is_none()
             && matches!(
                 update,
-                Update::Ready(Action::Inspect { target: None } | Action::Wait(_))
+                Update::Ready(
+                    Action::Inspect { target: None } | Action::Wait(_) | Action::WaitUntil { .. }
+                )
             );
         if stale && !recovering {
             if !self.protected_input
@@ -2047,7 +2049,10 @@ impl Owner {
                     ActionFeedback::attach(&mut work, cues.clone());
                 }
                 let is_move = matches!(update, Update::Ready(Action::Move { .. }));
-                let waits = matches!(update, Update::Ready(Action::Wait(_)));
+                let waits = matches!(
+                    update,
+                    Update::Ready(Action::Wait(_) | Action::WaitUntil { .. })
+                );
                 let mut before = if acts || fixed.is_some() {
                     Some(work.before().await?)
                 } else {

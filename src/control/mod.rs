@@ -29,7 +29,7 @@ pub use crate::models::ExchangeRef;
 pub use crate::surface::{
     SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture, SurfaceKind,
 };
-pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
+pub use block::{ActionBlock, ActionBlockStep, BlockOutcome, WaitCondition};
 pub use canvas::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
 pub use claim::{ClaimError, DesktopClaim};
 pub use gate::Effect;
@@ -365,6 +365,10 @@ pub enum Action {
         target: Option<Target>,
     },
     Wait(Duration),
+    WaitUntil {
+        max: Duration,
+        until: WaitCondition,
+    },
     Stop,
     Circle {
         center: NormPoint,
@@ -395,6 +399,7 @@ impl std::fmt::Debug for Action {
             Self::Text { .. } => "Action::Text",
             Self::Inspect { .. } => "Action::Inspect",
             Self::Wait { .. } => "Action::Wait",
+            Self::WaitUntil { .. } => "Action::WaitUntil",
             Self::Stop { .. } => "Action::Stop",
             Self::Circle { .. } => "Action::Circle",
             Self::Box { .. } => "Action::Box",

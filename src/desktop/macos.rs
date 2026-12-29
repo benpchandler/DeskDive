@@ -393,10 +393,17 @@ impl OwnedCF {
             role.as_deref(),
             subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
         )?;
-        if control.pid()? != foreground.pid
-            || control.required_element(c"AXWindow")? != foreground.window
-        {
+        if control.pid()? != foreground.pid {
             return Err(QueryFailed);
+        }
+        // Accept sibling windows owned by the exact same foreground process (e.g.
+        // Apple Mail's Cmd+N compose window vs main viewer, or native sheets),
+        // while still failing closed if AXWindow belongs to a different process.
+        if let Ok(Some(ctrl_win)) = control.attribute(c"AXWindow") {
+            let ctrl_win = ctrl_win.element()?;
+            if ctrl_win.pid()? != foreground.pid {
+                return Err(QueryFailed);
+            }
         }
         Ok(Some(control))
     }
@@ -470,18 +477,19 @@ impl OwnedCF {
     }
 
     // Match the same frontmost window as screen::active_window (layer-0 apps first,
-    // falling back to a focused elevated launcher panel like Spotlight / Siri AI in
-    // unpinned mode when no layer-0 window belongs to the focused AX pid).
-    // AX and Quartz both report global points, including on mixed-DPI desktops.
+    // preferring exact rect match, then best-overlap layer-0 fallback for native AppKit
+    // windows like Mail compose whose toolbar/shadow AX frame differs slightly from Quartz,
+    // then elevated launcher panels like Spotlight/Siri in unpinned mode).
     fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
         use core_graphics::window;
         use objc::{Pool, msg};
         unsafe extern "C" {
             fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
-            fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
         }
         let frame = self.frame(|| true)?;
         let _pool = Pool::new();
+        let allow_elevated = !crate::control::pin::is_pinned() && pid as u32 != std::process::id();
+        let mut candidates: Vec<(i32, CGRect, u32, String)> = Vec::new();
         unsafe {
             let list = window::copy_window_info(
                 window::kCGWindowListOptionOnScreenOnly
@@ -489,7 +497,6 @@ impl OwnedCF {
                 0,
             )
             .ok_or(QueryFailed)?;
-            let mut elevated_match: Option<(String, u32)> = None;
             for dict in &list {
                 let value = |key| CFDictionaryGetValue(*dict, key);
                 if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid {
@@ -498,64 +505,120 @@ impl OwnedCF {
                 let layer = msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32);
                 let bounds = value(window::kCGWindowBounds.cast());
                 let mut rect = CGRect::default();
-                let rect_matches = !bounds.is_null()
-                    && CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
-                    && CGRectEqualToRect(frame, rect);
-                if layer == 0 {
-                    if !rect_matches {
-                        continue;
-                    }
-                    let id = msg!(
-                        value(window::kCGWindowNumber.cast()),
-                        c"unsignedIntValue",
-                        u32
-                    );
-                    let name = msg!(
-                        value(window::kCGWindowOwnerName.cast()),
-                        c"UTF8String",
-                        *const c_char
-                    );
-                    if name.is_null() || id == 0 {
-                        return Err(QueryFailed);
-                    }
-                    return Ok((
-                        CStr::from_ptr(name)
-                            .to_str()
-                            .map_err(|_| QueryFailed)?
-                            .to_owned(),
-                        id,
-                    ));
+                if bounds.is_null() || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect) {
+                    continue;
                 }
-                if layer > 0
-                    && elevated_match.is_none()
-                    && rect_matches
-                    && !crate::control::pin::is_pinned()
-                    && pid as u32 != std::process::id()
-                {
-                    let id = msg!(
-                        value(window::kCGWindowNumber.cast()),
-                        c"unsignedIntValue",
-                        u32
-                    );
-                    let name = msg!(
-                        value(window::kCGWindowOwnerName.cast()),
-                        c"UTF8String",
-                        *const c_char
-                    );
-                    if !name.is_null()
-                        && id != 0
-                        && let Ok(owner) = CStr::from_ptr(name).to_str()
-                    {
-                        elevated_match = Some((owner.to_owned(), id));
-                    }
+                let id = msg!(
+                    value(window::kCGWindowNumber.cast()),
+                    c"unsignedIntValue",
+                    u32
+                );
+                let name = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                if name.is_null() || id == 0 {
+                    continue;
                 }
-            }
-            if let Some(found) = elevated_match {
-                return Ok(found);
+                let Ok(owner) = CStr::from_ptr(name).to_str() else {
+                    continue;
+                };
+                candidates.push((layer, rect, id, owner.to_owned()));
             }
         }
-        Err(QueryFailed)
+        select_quartz_window(frame, &candidates, allow_elevated).ok_or(QueryFailed)
     }
+}
+
+fn rect_overlap_area(a: CGRect, b: CGRect) -> f64 {
+    let x0 = a.origin.x.max(b.origin.x);
+    let y0 = a.origin.y.max(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    if x1 <= x0 || y1 <= y0 {
+        0.0
+    } else {
+        (x1 - x0) * (y1 - y0)
+    }
+}
+
+fn rect_equal(a: CGRect, b: CGRect) -> bool {
+    a.origin.x == b.origin.x
+        && a.origin.y == b.origin.y
+        && a.size.width == b.size.width
+        && a.size.height == b.size.height
+}
+
+/// Select the best Quartz window candidate for an AX window `frame` owned by the target PID.
+/// Priority:
+///   1. Exact `layer == 0` rect match.
+///   2. Highest-overlap `layer == 0` window (handles Mail/AppKit toolbar & animation insets).
+///   3. Frontmost `layer == 0` window in z-order (if mid-animation with non-overlapping rect).
+///   4. Elevated (`0 < layer < 24`) exact or overlapping panel when `allow_elevated` is true.
+fn select_quartz_window(
+    frame: CGRect,
+    candidates: &[(i32, CGRect, u32, String)],
+    allow_elevated: bool,
+) -> Option<(String, u32)> {
+    // 1. Exact layer-0 match
+    for (layer, rect, id, owner) in candidates {
+        if *layer == 0 && rect_equal(frame, *rect) {
+            return Some((owner.clone(), *id));
+        }
+    }
+    // 2. Best overlapping layer-0 window
+    let mut best_layer0: Option<(f64, String, u32)> = None;
+    let mut first_layer0: Option<(String, u32)> = None;
+    for (layer, rect, id, owner) in candidates {
+        if *layer != 0 {
+            continue;
+        }
+        if first_layer0.is_none() && rect.size.width >= 20.0 && rect.size.height >= 20.0 {
+            first_layer0 = Some((owner.clone(), *id));
+        }
+        let area = rect_overlap_area(frame, *rect);
+        if area > 0.0
+            && best_layer0
+                .as_ref()
+                .is_none_or(|(best_area, _, _)| area > *best_area)
+        {
+            best_layer0 = Some((area, owner.clone(), *id));
+        }
+    }
+    if let Some((_, owner, id)) = best_layer0 {
+        return Some((owner, id));
+    }
+    // 3. Frontmost layer-0 window
+    if let Some(found) = first_layer0 {
+        return Some(found);
+    }
+    // 4. Elevated launcher panel (e.g. Spotlight / Siri / Raycast)
+    if allow_elevated {
+        for (layer, rect, id, owner) in candidates {
+            if *layer > 0 && *layer < 24 && rect_equal(frame, *rect) {
+                return Some((owner.clone(), *id));
+            }
+        }
+        let mut best_elev: Option<(f64, String, u32)> = None;
+        for (layer, rect, id, owner) in candidates {
+            if *layer <= 0 || *layer >= 24 {
+                continue;
+            }
+            let area = rect_overlap_area(frame, *rect);
+            if area > 0.0
+                && best_elev
+                    .as_ref()
+                    .is_none_or(|(best_area, _, _)| area > *best_area)
+            {
+                best_elev = Some((area, owner.clone(), *id));
+            }
+        }
+        if let Some((_, owner, id)) = best_elev {
+            return Some((owner, id));
+        }
+    }
+    None
 }
 
 fn source(preflight: bool) -> Result<CGEventSource, DesktopError> {
@@ -1200,5 +1263,43 @@ mod tests {
         assert_eq!(keycode("F12").unwrap(), KeyCode::F12);
         assert!(keycode("F0").is_err());
         assert!(keycode("unknown").is_err());
+    }
+
+    #[test]
+    fn select_quartz_window_prefers_exact_then_best_overlap_for_appkit_insets() {
+        let mk = |x: f64, y: f64, w: f64, h: f64| {
+            CGRect::new(
+                &CGPoint::new(x, y),
+                &core_graphics::geometry::CGSize::new(w, h),
+            )
+        };
+        let compose_ax = mk(200.0, 120.0, 720.0, 540.0);
+        // Mail compose window shifted 2pt by unified toolbar/shadow vs main viewer.
+        let non_overlapping_viewer = vec![
+            (0, mk(198.0, 118.0, 724.0, 544.0), 401, "Mail".into()),
+            (0, mk(1000.0, 40.0, 600.0, 800.0), 400, "Mail".into()),
+        ];
+        assert_eq!(
+            select_quartz_window(compose_ax, &non_overlapping_viewer, true),
+            Some(("Mail".into(), 401))
+        );
+        // Exact match always wins over any larger overlapping window.
+        let with_exact = vec![
+            (0, mk(40.0, 40.0, 1200.0, 800.0), 400, "Mail".into()),
+            (0, compose_ax, 402, "Mail".into()),
+        ];
+        assert_eq!(
+            select_quartz_window(compose_ax, &with_exact, true),
+            Some(("Mail".into(), 402))
+        );
+        // Elevated Spotlight panel with 1px animation delta matches when allow_elevated=true,
+        // and is rejected when allow_elevated=false.
+        let spotlight = vec![(20, mk(500.0, 201.0, 680.0, 420.0), 900, "Spotlight".into())];
+        let spot_ax = mk(500.0, 200.0, 680.0, 68.0);
+        assert_eq!(
+            select_quartz_window(spot_ax, &spotlight, true),
+            Some(("Spotlight".into(), 900))
+        );
+        assert_eq!(select_quartz_window(spot_ax, &spotlight, false), None);
     }
 }
