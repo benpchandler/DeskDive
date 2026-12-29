@@ -1433,34 +1433,152 @@ fn ax_focused_elevated_window(top_layer0_pid: Option<i32>) -> Option<(i32, CGRec
     }
 }
 
-/// Live fallback PID for macOS 27 worker threads where system-wide
-/// `AXFocusedApplication` returns `kAXErrorCannotComplete` (-25204).
-pub(super) fn frontmost_app_pid_fallback() -> Option<i32> {
-    let _pool = Pool::new();
-    let ws = unsafe { msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id) };
-    let fm = unsafe { msg!(ws, c"frontmostApplication", objc::Id) };
-    if !fm.is_null() {
-        let pid = unsafe { msg!(fm, c"processIdentifier", i32) };
-        if pid > 0 {
-            return Some(pid);
+/// Per-PID check for whether an elevated non-security launcher (e.g. Spotlight,
+/// Raycast) currently holds AX focus. Works on macOS 27 headless worker threads
+/// even when system-wide `AXFocusedApplication` returns `-25204`.
+fn ax_pid_has_focus(pid: i32) -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateApplication(pid: i32) -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(
+            element: CFRef,
+            attribute: CFRef,
+            value: *mut CFRef,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFStringCreateWithCString(alloc: CFRef, c_str: *const c_char, encoding: u32) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
         }
     }
-    let self_pid = std::process::id() as i32;
-    let list = window::copy_window_info(
-        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
-        0,
-    )?;
-    for dict in &list {
-        let layer = unsafe { msg!(CFDictionaryGetValue(*dict, window::kCGWindowLayer.cast()), c"intValue", i32) };
-        if layer != 0 {
+    const UTF8: u32 = 0x08000100;
+    unsafe {
+        if AXIsProcessTrusted() == 0 || pid <= 0 {
+            return false;
+        }
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let app = AxRef(app);
+        let _ = AXUIElementSetMessagingTimeout(app.0, 0.08);
+        for attr in [c"AXFocusedUIElement", c"AXFocusedWindow"] {
+            let key = CFStringCreateWithCString(std::ptr::null(), attr.as_ptr(), UTF8);
+            if key.is_null() {
+                continue;
+            }
+            let key = AxRef(key);
+            let mut val: CFRef = std::ptr::null();
+            let status = AXUIElementCopyAttributeValue(app.0, key.0, &mut val);
+            if status == 0 && !val.is_null() {
+                let _val = AxRef(val);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Pure selection rule for `frontmost_app_pid_fallback`:
+/// scans live Quartz z-order front-to-back, preferring a focused elevated launcher
+/// (`0 < layer < 24`, non-security, AX-focused) above standard windows, and otherwise
+/// selecting the frontmost `layer == 0` window's PID (skipping self and resident HUD).
+fn select_live_frontmost_pid(
+    entries: &[(i32, i32, f64, f64, bool, bool)],
+    self_pid: i32,
+    resident_hud_pid: Option<u32>,
+) -> Option<i32> {
+    for &(layer, pid, width, height, is_security, has_focused_ax) in entries {
+        if pid <= 0
+            || pid == self_pid
+            || resident_hud_pid.is_some_and(|r| r == pid as u32)
+            || width < 20.0
+            || height < 20.0
+        {
             continue;
         }
-        let pid = unsafe { msg!(CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast()), c"intValue", i32) };
-        if pid > 0 && pid != self_pid && !is_resident_hud_pid(pid) {
+        if layer > 0 && layer < 24 && !is_security && has_focused_ax {
+            return Some(pid);
+        }
+        if layer == 0 {
             return Some(pid);
         }
     }
     None
+}
+
+/// Live fallback PID for macOS 27 worker threads where system-wide
+/// `AXFocusedApplication` returns `kAXErrorCannotComplete` (-25204).
+///
+/// Queries WindowServer directly via `CGWindowListCopyWindowInfo` instead of
+/// `NSWorkspace.sharedWorkspace.frontmostApplication`, which caches per-runloop
+/// and stays frozen at the startup app inside headless stdio MCP processes.
+pub(super) fn frontmost_app_pid_fallback() -> Option<i32> {
+    let _pool = Pool::new();
+    let self_pid = std::process::id() as i32;
+    let resident_hud_pid = RESIDENT_HUD_CANVAS.lock().ok().and_then(|s| s.map(|(p, _)| p));
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let mut checked_elevated = Vec::new();
+    let mut entries = Vec::new();
+    for dict in &list {
+        let layer = unsafe {
+            msg!(
+                CFDictionaryGetValue(*dict, window::kCGWindowLayer.cast()),
+                c"intValue",
+                i32
+            )
+        };
+        if layer < 0 || layer >= 24 {
+            continue;
+        }
+        let pid = unsafe {
+            msg!(
+                CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast()),
+                c"intValue",
+                i32
+            )
+        };
+        if pid <= 0 || pid == self_pid || resident_hud_pid.is_some_and(|r| r == pid as u32) {
+            continue;
+        }
+        let Some(rect) = window_rect(*dict) else {
+            continue;
+        };
+        if rect.size.width < 20.0 || rect.size.height < 20.0 {
+            continue;
+        }
+        if layer == 0 {
+            entries.push((layer, pid, rect.size.width, rect.size.height, false, false));
+            break;
+        }
+        let is_security = is_elevated_security_bundle(bundle_id(pid).as_deref());
+        let has_focus = if !is_security && !checked_elevated.contains(&pid) {
+            checked_elevated.push(pid);
+            ax_pid_has_focus(pid)
+        } else {
+            false
+        };
+        entries.push((
+            layer,
+            pid,
+            rect.size.width,
+            rect.size.height,
+            is_security,
+            has_focus,
+        ));
+    }
+    select_live_frontmost_pid(&entries, self_pid, resident_hud_pid)
 }
 
 // Quartz returns front-to-back dictionaries. For an effect edge, every window
@@ -1652,13 +1770,10 @@ pub(super) fn front_window(
                         continue;
                     }
                 } else {
-                    // Use live AXFocusedApplication PID instead of NSWorkspace.frontmostApplication,
-                    // which caches per-runloop and goes stale on Tokio worker threads after switching apps.
-                    let front_pid = ax_focused_app_pid().unwrap_or_else(|| {
-                        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
-                        let front = msg!(workspace, c"frontmostApplication", objc::Id);
-                        msg!(front, c"processIdentifier", i32)
-                    });
+                    // Use live AXFocusedApplication PID or live WindowServer top layer-0 PID
+                    // instead of NSWorkspace.frontmostApplication, which freezes at the
+                    // startup app inside headless stdio MCP processes without an NSRunLoop.
+                    let front_pid = ax_focused_app_pid().or(top_layer0_pid).unwrap_or(pid);
                     if front_pid != pid {
                         return None;
                     }
@@ -2583,5 +2698,36 @@ mod tests {
         assert!(!is_resident_hud_canvas(4243, 9001));
         clear_resident_hud_canvas();
         assert!(!is_resident_hud_canvas(4242, 9001));
+    }
+
+    #[test]
+    fn select_live_frontmost_pid_uses_live_z_order_and_focused_launchers() {
+        // (layer, pid, width, height, is_security, has_focused_ax)
+        let self_pid = 100;
+        let hud_pid = Some(200);
+
+        // 1. Live frontmost layer-0 window (Mail=51092) wins over background (Antigravity=22924),
+        // skipping self, resident HUD, and unfocused overlays.
+        let mail_front = vec![
+            (20, 200, 1800.0, 1200.0, false, false), // resident HUD
+            (20, 900, 300.0, 80.0, false, false),    // unfocused notification/overlay
+            (0, 51092, 1660.0, 1884.0, false, false), // Mail (live frontmost)
+            (0, 22924, 3402.0, 1800.0, false, false), // Antigravity (behind)
+        ];
+        assert_eq!(select_live_frontmost_pid(&mail_front, self_pid, hud_pid), Some(51092));
+
+        // 2. Focused elevated Spotlight launcher (pid=777) above Mail wins over Mail.
+        let spotlight_open = vec![
+            (20, 777, 680.0, 68.0, false, true),     // Spotlight focused
+            (0, 51092, 1660.0, 1884.0, false, false), // Mail behind
+        ];
+        assert_eq!(select_live_frontmost_pid(&spotlight_open, self_pid, hud_pid), Some(777));
+
+        // 3. Elevated security/TCC dialog (is_security=true) is never picked as a launcher.
+        let tcc_dialog = vec![
+            (20, 888, 320.0, 220.0, true, true),     // TCC System Events dialog
+            (0, 51092, 1660.0, 1884.0, false, false),
+        ];
+        assert_eq!(select_live_frontmost_pid(&tcc_dialog, self_pid, hud_pid), Some(51092));
     }
 }
