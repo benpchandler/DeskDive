@@ -407,7 +407,9 @@ impl OwnedCF {
         Ok(frame)
     }
 
-    // Match the same frontmost layer-zero window as screen::active_window.
+    // Match the same frontmost window as screen::active_window (layer-0 apps first,
+    // falling back to a focused elevated launcher panel like Spotlight / Siri AI in
+    // unpinned mode when no layer-0 window belongs to the focused AX pid).
     // AX and Quartz both report global points, including on mixed-DPI desktops.
     fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
         use core_graphics::window;
@@ -425,41 +427,69 @@ impl OwnedCF {
                 0,
             )
             .ok_or(QueryFailed)?;
+            let mut elevated_match: Option<(String, u32)> = None;
             for dict in &list {
                 let value = |key| CFDictionaryGetValue(*dict, key);
-                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
-                    || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
-                {
+                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid {
                     continue;
                 }
+                let layer = msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32);
                 let bounds = value(window::kCGWindowBounds.cast());
                 let mut rect = CGRect::default();
-                if bounds.is_null()
-                    || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
-                    || !CGRectEqualToRect(frame, rect)
+                let rect_matches = !bounds.is_null()
+                    && CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
+                    && CGRectEqualToRect(frame, rect);
+                if layer == 0 {
+                    if !rect_matches {
+                        return Err(QueryFailed);
+                    }
+                    let id = msg!(
+                        value(window::kCGWindowNumber.cast()),
+                        c"unsignedIntValue",
+                        u32
+                    );
+                    let name = msg!(
+                        value(window::kCGWindowOwnerName.cast()),
+                        c"UTF8String",
+                        *const c_char
+                    );
+                    if name.is_null() || id == 0 {
+                        return Err(QueryFailed);
+                    }
+                    return Ok((
+                        CStr::from_ptr(name)
+                            .to_str()
+                            .map_err(|_| QueryFailed)?
+                            .to_owned(),
+                        id,
+                    ));
+                }
+                if layer > 0
+                    && elevated_match.is_none()
+                    && rect_matches
+                    && !crate::control::pin::is_pinned()
+                    && pid as u32 != std::process::id()
                 {
-                    return Err(QueryFailed);
+                    let id = msg!(
+                        value(window::kCGWindowNumber.cast()),
+                        c"unsignedIntValue",
+                        u32
+                    );
+                    let name = msg!(
+                        value(window::kCGWindowOwnerName.cast()),
+                        c"UTF8String",
+                        *const c_char
+                    );
+                    if !name.is_null()
+                        && id != 0
+                        && let Ok(owner) = CStr::from_ptr(name).to_str()
+                    {
+                        elevated_match = Some((owner.to_owned(), id));
+                    }
                 }
-                let id = msg!(
-                    value(window::kCGWindowNumber.cast()),
-                    c"unsignedIntValue",
-                    u32
-                );
-                let name = msg!(
-                    value(window::kCGWindowOwnerName.cast()),
-                    c"UTF8String",
-                    *const c_char
-                );
-                if name.is_null() || id == 0 {
-                    return Err(QueryFailed);
-                }
-                return Ok((
-                    CStr::from_ptr(name)
-                        .to_str()
-                        .map_err(|_| QueryFailed)?
-                        .to_owned(),
-                    id,
-                ));
+            }
+            if let Some(found) = elevated_match {
+                return Ok(found);
             }
         }
         Err(QueryFailed)

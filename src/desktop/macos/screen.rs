@@ -1018,6 +1018,173 @@ pub(super) fn active_window(
     front_window(screens, apps, None, true)
 }
 
+/// Auth, security, and lock-screen system UI bundles that must never be treated as
+/// interactive elevated launchers in `front_window`.
+const ELEVATED_SECURITY_BUNDLES: &[&str] = &[
+    "com.apple.SecurityAgent",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.AuthKitUI",
+    "com.apple.authorizationhost",
+    "com.apple.loginwindow",
+    "com.apple.keychainaccess",
+    "com.apple.CoreServicesUIAgent",
+    "com.apple.UserNotificationCenter",
+];
+
+fn is_elevated_security_bundle(bundle: Option<&str>) -> bool {
+    bundle.is_some_and(|b| {
+        ELEVATED_SECURITY_BUNDLES
+            .iter()
+            .any(|denied| denied.eq_ignore_ascii_case(b))
+    })
+}
+
+/// Bounded-timeout Accessibility hit-test at global point `p` (logical display points).
+/// Returns the owning PID that macOS actually routes clicks to at `p`, or `None` on
+/// error/timeout so callers fail closed.
+fn ax_hit_pid_at(p: CGPoint) -> Option<i32> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyElementAtPosition(
+            application: CFRef,
+            x: f32,
+            y: f32,
+            element: *mut CFRef,
+        ) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let mut hit: CFRef = std::ptr::null();
+        if AXUIElementCopyElementAtPosition(sys.0, p.x as f32, p.y as f32, &mut hit) != 0
+            || hit.is_null()
+        {
+            return None;
+        }
+        let hit = AxRef(hit);
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(hit.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
+/// If a non-activating elevated launcher (such as Spotlight / Siri AI / Raycast) currently
+/// holds macOS Accessibility focus in unpinned mode, return its `(pid, focused_window_rect)`.
+fn ax_focused_elevated_window() -> Option<(i32, CGRect)> {
+    if crate::control::pin::is_pinned() {
+        return None;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFGetTypeID(value: CFRef) -> usize;
+        fn CFStringCreateWithCString(
+            allocator: CFRef,
+            bytes: *const c_char,
+            encoding: u32,
+        ) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    const UTF8: u32 = 0x08000100;
+    const NO_VALUE: i32 = -25212;
+    let copy_attr = |el: CFRef, name: &CStr| -> Option<AxRef> {
+        unsafe {
+            let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+            if key.is_null() {
+                return None;
+            }
+            let key = AxRef(key);
+            let mut val: CFRef = std::ptr::null();
+            let status = AXUIElementCopyAttributeValue(el, key.0, &mut val);
+            if (status == 0 || status == NO_VALUE) && !val.is_null() {
+                Some(AxRef(val))
+            } else {
+                None
+            }
+        }
+    };
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let app = copy_attr(sys.0, c"AXFocusedApplication")?;
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+        let front = msg!(workspace, c"frontmostApplication", objc::Id);
+        if msg!(front, c"processIdentifier", i32) == pid {
+            return None;
+        }
+        if is_elevated_security_bundle(bundle_id(pid).as_deref()) {
+            return None;
+        }
+        let _ = AXUIElementSetMessagingTimeout(app.0, 0.12);
+        let win = copy_attr(app.0, c"AXFocusedWindow")?;
+        let mut win_pid: i32 = 0;
+        if AXUIElementGetPid(win.0, &mut win_pid) != 0 || win_pid != pid {
+            return None;
+        }
+        let pos = copy_attr(win.0, c"AXPosition")?;
+        let size = copy_attr(win.0, c"AXSize")?;
+        let mut frame = CGRect::default();
+        if CFGetTypeID(pos.0) != AXValueGetTypeID()
+            || CFGetTypeID(size.0) != AXValueGetTypeID()
+            || AXValueGetValue(pos.0, 1, (&raw mut frame.origin).cast()) == 0
+            || AXValueGetValue(size.0, 2, (&raw mut frame.size).cast()) == 0
+            || frame.is_empty()
+        {
+            return None;
+        }
+        Some((pid, frame))
+    }
+}
+
 // Quartz returns front-to-back dictionaries. For an effect edge, every window
 // above the foreground that covers the actual anchor is a potential occluder.
 pub(super) fn front_window(
@@ -1026,11 +1193,22 @@ pub(super) fn front_window(
     anchor: Option<CGPoint>,
     capture: bool,
 ) -> Option<(WindowInfo, WindowIdentity)> {
+    unsafe extern "C" {
+        fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
+    }
     let _pool = Pool::new();
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
+    let mut cached_elevated_focus: Option<Option<(i32, CGRect)>> = None;
+    let mut elevated_focus = || -> Option<(i32, CGRect)> {
+        *cached_elevated_focus.get_or_insert_with(ax_focused_elevated_window)
+    };
+    let mut cached_ax_hit: Option<Option<i32>> = None;
+    let mut ax_hit = |p: CGPoint| -> Option<i32> {
+        *cached_ax_hit.get_or_insert_with(|| ax_hit_pid_at(p))
+    };
     for dict in &list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
@@ -1038,28 +1216,122 @@ pub(super) fn front_window(
             if layer.is_null() {
                 return None;
             }
-            if msg!(layer, c"intValue", i32) != 0 {
-                if let Some(p) = anchor
-                    && window_rect(*dict)?.contains(&p)
-                {
-                    // Only the canvas is permanently mouse-transparent. A
-                    // visible Pill or panel can still intercept the press.
-                    let id = msg!(
-                        value(window::kCGWindowNumber.cast()),
-                        c"unsignedIntValue",
-                        u32
-                    );
-                    let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
-                    let own_canvas = id != 0
-                        && pid as u32 == std::process::id()
-                        && HUD.lock().ok()?.snapshot()?.0[0] == id;
-                    if !own_canvas && !is_resident_hud_canvas(pid, id) {
-                        // An opt-in allowlisted click-through overlay is skipped
-                        // only when it covers a whole display.
-                        if !allowlisted_overlay(*dict, screens, pid, id) {
-                            return None;
+            let layer_num = msg!(layer, c"intValue", i32);
+            if layer_num != 0 {
+                let id = msg!(
+                    value(window::kCGWindowNumber.cast()),
+                    c"unsignedIntValue",
+                    u32
+                );
+                let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+                let own_canvas = id != 0
+                    && pid > 0
+                    && pid as u32 == std::process::id()
+                    && HUD
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.snapshot())
+                        .is_some_and(|(ids, _)| ids[0] == id);
+                let resident_canvas = is_resident_hud_canvas(pid, id);
+                if let Some(p) = anchor {
+                    if let Some(rect) = window_rect(*dict)
+                        && rect.contains(&p)
+                    {
+                        if own_canvas || resident_canvas || allowlisted_overlay(*dict, screens, pid, id) {
+                            continue;
                         }
+                        // Real AX hit-test tie-breaker: if macOS routes clicks at `p` to a
+                        // different process underneath (e.g. transparent regions of Notification
+                        // Center, Sand, or Siri AI), skip this click-through overlay.
+                        let Some(hit_pid) = ax_hit(p) else {
+                            return None;
+                        };
+                        if hit_pid != pid {
+                            continue;
+                        }
+                        // If macOS routes clicks at `p` to this elevated window AND it is the
+                        // active non-activating launcher (e.g. Spotlight / Siri AI / Raycast),
+                        // return it as the hit target.
+                        if layer_num > 0
+                            && layer_num < 24
+                            && pid > 0
+                            && id != 0
+                            && let Some((ax_pid, ax_frame)) = elevated_focus()
+                            && ax_pid == pid
+                            && CGRectEqualToRect(rect, ax_frame)
+                        {
+                            let string = |key| {
+                                let text = msg!(value(key), c"UTF8String", *const c_char);
+                                (!text.is_null())
+                                    .then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+                            };
+                            let app = if apps.is_empty() {
+                                string(window::kCGWindowOwnerName.cast())
+                            } else {
+                                Some(bundle_id(pid)?)
+                            };
+                            if semantic::app_excluded(apps, || app.as_deref()) {
+                                return None;
+                            }
+                            let info = WindowInfo {
+                                editable: None,
+                                id: id.to_string(),
+                                title: if capture {
+                                    string(window::kCGWindowName.cast()).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                },
+                                app,
+                                bounds: pixel_bounds(screens, rect),
+                            };
+                            let identity = WindowIdentity {
+                                process_id: Some(pid as u32),
+                                ..WindowIdentity::from(&info)
+                            };
+                            return Some((info, identity));
+                        }
+                        return None;
                     }
+                } else if layer_num > 0
+                    && layer_num < 24
+                    && pid > 0
+                    && id != 0
+                    && !own_canvas
+                    && !resident_canvas
+                    && let Some(rect) = window_rect(*dict)
+                    && let Some((ax_pid, ax_frame)) = elevated_focus()
+                    && ax_pid == pid
+                    && CGRectEqualToRect(rect, ax_frame)
+                {
+                    let string = |key| {
+                        let text = msg!(value(key), c"UTF8String", *const c_char);
+                        (!text.is_null())
+                            .then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+                    };
+                    let app = if apps.is_empty() {
+                        string(window::kCGWindowOwnerName.cast())
+                    } else {
+                        Some(bundle_id(pid)?)
+                    };
+                    if semantic::app_excluded(apps, || app.as_deref()) {
+                        return None;
+                    }
+                    let info = WindowInfo {
+                        editable: None,
+                        id: id.to_string(),
+                        title: if capture {
+                            string(window::kCGWindowName.cast()).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        app,
+                        bounds: pixel_bounds(screens, rect),
+                    };
+                    let identity = WindowIdentity {
+                        process_id: Some(pid as u32),
+                        ..WindowIdentity::from(&info)
+                    };
+                    return Some((info, identity));
                 }
                 continue;
             }
