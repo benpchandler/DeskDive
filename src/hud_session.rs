@@ -1048,11 +1048,17 @@ mod unix_impl {
         active: bool,
         action: Option<String>,
     ) -> Option<HudSessionStatus> {
+        if !is_socket_available() {
+            return None;
+        }
         let path = default_socket_path().ok()?;
         set_activity_at(&path, active, action).ok()
     }
 
     pub fn notify_agent_note_default(note: Option<phase2::AgentNote>) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
         default_socket_path()
             .ok()
             .and_then(|p| set_agent_note_at(&p, note).ok())
@@ -1074,6 +1080,9 @@ mod unix_impl {
         progress: Option<TaskProgress>,
         done: bool,
     ) -> Option<HudSessionStatus> {
+        if !is_socket_available() {
+            return None;
+        }
         let path = default_socket_path().ok()?;
         set_progress_at(&path, step, progress, done).ok()
     }

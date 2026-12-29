@@ -229,7 +229,9 @@ impl Owner {
             self.takeover_until = None;
             self.motion.clear();
             self.authority.reactivate();
-            let _ = crate::hud_session::notify_paused_default(false, None);
+            if self.uses_resident_hud() {
+                let _ = crate::hud_session::notify_paused_default(false, None);
+            }
             if let Some(pause_id) = self.pause.take() {
                 self.emit(SessionFact::SessionResumed {
                     pause_id,

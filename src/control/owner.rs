@@ -1693,10 +1693,12 @@ impl Owner {
             {
                 self.auto_resume_at = Some(last + idle_window);
                 let _ = self.pause_for(PauseCause::PhysicalTakeover).await;
-                let _ = crate::hud_session::notify_paused_default(
-                    true,
-                    Some("Paused · You have control".into()),
-                );
+                if self.uses_resident_hud() {
+                    let _ = crate::hud_session::notify_paused_default(
+                        true,
+                        Some("Paused · You have control".into()),
+                    );
+                }
                 self.respond(reply, Err(ControlError::Blocked(Paused)));
                 return;
             }

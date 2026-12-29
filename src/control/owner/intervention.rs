@@ -525,10 +525,12 @@ impl Owner {
             let _ = self.pause_for(cause).await;
             if physical && let Some(idle_window) = self.config.auto_resume_on_user_idle {
                 self.auto_resume_at = Some(Instant::now() + idle_window);
-                let _ = crate::hud_session::notify_paused_default(
-                    true,
-                    Some("Paused · You have control".into()),
-                );
+                if self.uses_resident_hud() {
+                    let _ = crate::hud_session::notify_paused_default(
+                        true,
+                        Some("Paused · You have control".into()),
+                    );
+                }
             }
         }
     }

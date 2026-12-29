@@ -16,16 +16,25 @@ use super::*;
 pub(super) struct Feedback {
     generation_id: u64,
     motion_trail: bool,
+    resident_hud: bool,
     seq: Arc<AtomicU64>,
     token: CancellationToken,
     overlay: Arc<dyn Overlay>,
 }
 
 impl Owner {
+    pub(super) fn uses_resident_hud(&self) -> bool {
+        !matches!(
+            self.desktop.capabilities().intervention.map(|i| i.source),
+            Some(crate::desktop::InterventionSource::Fake)
+        )
+    }
+
     pub(super) fn feedback(&self) -> Feedback {
         Feedback {
             generation_id: self.status.generation_id,
             motion_trail: self.config.motion_trail,
+            resident_hud: self.uses_resident_hud(),
             seq: self.hud_seq.clone(),
             token: self.token.clone(),
             overlay: self.overlay.clone(),
@@ -38,7 +47,10 @@ impl Feedback {
         // The owner may still be draining a cancelled job before presenting
         // the next generation. Do not add feedback to the retiring HUD.
         if !self.token.is_cancelled() {
-            if let Some(session_cue) = crate::hud_session::HudSessionCue::from_hud_cue_kind(&kind) {
+            if self.resident_hud
+                && let Some(session_cue) =
+                    crate::hud_session::HudSessionCue::from_hud_cue_kind(&kind)
+            {
                 let _ = crate::hud_session::emit_cue_default(session_cue);
             }
             self.overlay.feedback(HudCue {
