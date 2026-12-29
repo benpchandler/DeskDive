@@ -43,7 +43,11 @@ async fn submit(handle: &ControlHandle, steps: Vec<ActionBlockStep>) -> ResultMs
 
 #[tokio::test]
 async fn bounded_opt_in_only() {
-    for steps in [vec![], vec![text("a"); 4], vec![text("a"), text("")]] {
+    for steps in [
+        vec![],
+        vec![text("a"); ActionBlock::MAX_STEPS + 1],
+        vec![text("a"), text("")],
+    ] {
         assert!(ActionBlock::new(steps).is_err());
     }
     for (mode, enabled) in [
@@ -468,7 +472,7 @@ fn terse_proposals_are_complete_and_mode_checked() {
         "key name=\"a\"\ntype text=\"b\"",
         "stop",
         r#"type text="ok"; key name="""#,
-        r#"key name="a"; key name="b"; key name="c"; key name="d""#,
+        r#"key name="a"; key name="b"; key name="c"; key name="d"; key name="e"; key name="f"; key name="g""#,
     ] {
         assert!(parse(line).is_err(), "{line}");
     }

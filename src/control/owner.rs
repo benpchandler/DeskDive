@@ -1854,6 +1854,7 @@ impl Owner {
                     // so focus-changing sequences (e.g. Cmd+Space -> wait -> type_text)
                     // do not fail with stale_target against the pre-block window.
                     self.last = None;
+                    self.client_observation = None;
                     self.block = Some(run);
                     self.admit(next, reply);
                     return;
