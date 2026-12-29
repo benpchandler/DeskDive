@@ -728,6 +728,7 @@ struct Hud<S> {
     live_progress: Option<(u16, u16)>,
     canvas_agent_note: Option<phase2::AgentNote>,
     canvas_pause_annotate: phase2::PauseAnnotateSession,
+    canvas_active_border: Option<bool>,
     replay_visible: bool,
     pill: Option<Pixmap>,
     next_frame: Instant,
@@ -814,6 +815,7 @@ impl<S: Surfaces> Hud<S> {
             live_progress: None,
             canvas_agent_note: None,
             canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
+            canvas_active_border: None,
             replay_visible: false,
             pill: None,
             next_frame: Instant::now(),
@@ -1648,6 +1650,14 @@ impl<S: Surfaces> Hud<S> {
             && !matches!(scene.pill, PillState::Reviewing(_) | PillState::Terminated)
             && self.context.presentation == HudPresentation::None
             && !self.windows.clean_recording();
+        let active_border = (self.live_status_override.is_some()
+            && !self.context.pause_annotate.is_active())
+        .then_some(&scene.pill)
+        .and_then(|pill| match pill {
+            PillState::Running => Some(false),
+            PillState::Paused => Some(true),
+            _ => None,
+        });
         let full = self.canvas.is_none()
             || self.passive.is_some() != share
             || workspace != self.workspace
@@ -1660,6 +1670,7 @@ impl<S: Surfaces> Hud<S> {
                     .or(self.live_agent_note.as_ref())
                     .cloned()
             || self.canvas_pause_annotate != self.context.pause_annotate
+            || self.canvas_active_border != active_border
             || self
                 .layout
                 .as_ref()
@@ -1679,6 +1690,10 @@ impl<S: Surfaces> Hud<S> {
                 &self.context.presentation,
                 layout.scale,
             )?;
+            if let Some(paused) = active_border {
+                self.renderer
+                    .render_active_control_border(&mut pixels, workspace, layout.scale, paused);
+            }
             if self.context.pause_annotate.is_active() {
                 self.renderer.render_pause_annotate(
                     &mut pixels,
@@ -1717,6 +1732,7 @@ impl<S: Surfaces> Hud<S> {
             self.canvas_presentation = self.context.presentation.clone();
             self.canvas_agent_note = effective_note;
             self.canvas_pause_annotate = self.context.pause_annotate.clone();
+            self.canvas_active_border = active_border;
         }
         if authoritative {
             self.desired_editing = scene.pill == PillState::Editing;

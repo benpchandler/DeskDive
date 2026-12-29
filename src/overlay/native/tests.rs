@@ -825,7 +825,7 @@ async fn pointer_motion_does_not_paint_a_cursor_and_ripple_restores_the_guide() 
     feedback(&hud, 0, 1, HudCueKind::Click { at: (-265, 200) });
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    tokio::time::advance(Duration::from_millis(320)).await;
+    tokio::time::advance(Duration::from_millis(900)).await;
     hud.poll().unwrap();
     assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
 }
@@ -910,12 +910,12 @@ async fn cursor_does_not_reupload_a_stationary_target_and_completed_marks_expire
     }
     assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), locked.data());
     feedback(&hud, 7, 3, HudCueKind::ActionFinished);
-    tokio::time::advance(Duration::from_millis(220)).await;
+    tokio::time::advance(Duration::from_millis(850)).await;
     hud.poll().unwrap();
     let faded = hud.windows.canvas.as_ref().unwrap();
     assert_eq!(faded.pixel(180, 220).unwrap().alpha(), 0);
     assert!(faded.data().iter().any(|v| *v != 0));
-    tokio::time::advance(Duration::from_millis(880)).await;
+    tokio::time::advance(Duration::from_millis(300)).await;
     hud.poll().unwrap();
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
@@ -1115,20 +1115,20 @@ async fn full_frame_surfaces_show_one_finite_ripple_without_following_pointer() 
     hud.windows.full_frames_only = true;
     show(&mut hud, PillState::Running);
     feedback(&hud, 7, 1, HudCueKind::Click { at: (-140, 200) });
-    for i in 0..7 {
+    for i in 0..22 {
         hud.windows.pointer = Some((-20 - i, 210));
         tokio::time::advance(FRAME).await;
         hud.poll().unwrap();
     }
-    assert_eq!(hud.windows.uploads, 8);
-    assert_eq!(hud.windows.canvas_updates, 8);
+    assert_eq!(hud.windows.uploads, 23);
+    assert_eq!(hud.windows.canvas_updates, 23);
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 9);
+    assert_eq!(hud.windows.canvas_updates, 24);
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 9);
+    assert_eq!(hud.windows.canvas_updates, 24);
 }
 
 #[test]
@@ -3613,8 +3613,51 @@ async fn live_hud_session_cues_render_target_trail_and_click_ripple_while_ready(
 
     hud.request(Command::EmitLiveCue(HudCueKind::ActionFinished))
         .unwrap();
-    tokio::time::advance(Duration::from_millis(750)).await;
+    tokio::time::advance(Duration::from_millis(1200)).await;
     hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}
+
+#[test]
+fn live_hud_draws_emerald_working_and_amber_paused_screen_edge_borders() {
+    let mut hud = live_hud();
+    // Ready state stays clean (no border).
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+
+    // Working state draws emerald border on the screen edges.
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("1/3 · Opening Tuile…")),
+        progress: Some((1, 3)),
+    })
+    .unwrap();
+    let working_canvas = hud.windows.canvas.clone().unwrap();
+    assert!(has_marks(&working_canvas));
+
+    // Paused state switches border to amber (distinct pixels from emerald).
+    hud.request(Command::SetLivePaused {
+        paused: true,
+        status: Some(Arc::from("1/3 · Paused · You have control")),
+        progress: Some((1, 3)),
+    })
+    .unwrap();
+    let paused_canvas = hud.windows.canvas.clone().unwrap();
+    assert!(has_marks(&paused_canvas));
+    assert_ne!(working_canvas.data(), paused_canvas.data());
+
+    // Settling back to Ready removes the screen-edge border cleanly.
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
 

@@ -166,13 +166,44 @@ pub(in crate::desktop) trait Element: Sized {
     ) -> Result<Vec<Self>, ProtectedEntryReason>;
 }
 
+fn is_structural_wrapper_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXGenericContainer"
+            | "AXScrollArea"
+            | "AXSplitGroup"
+            | "AXWebArea"
+            | "AXLayoutArea"
+            | "AXList"
+            | "AXOutline"
+            | "AXRow"
+            | "AXCell"
+            | "AXToolbar"
+            | "AXSection"
+    )
+}
+
 fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
     use ProtectedEntryReason::{SecureField, Unsupported};
-    let mut queue = VecDeque::from([(None, root)]);
-    while let Some((parent, element)) = queue.pop_front() {
+    // Queue carries (nearest_kept_parent_id, dom_depth, element) so unnamed
+    // Electron/WebView wrapper divs can be pruned without losing interactive descendants.
+    let mut queue = VecDeque::from([(None, 0usize, root)]);
+    let max_visits = tree.limits.nodes.saturating_mul(10).max(256);
+    let mut visits = 0usize;
+    while let Some((parent, dom_depth, element)) = queue.pop_front() {
         if !tree.can_continue() {
             break;
         }
+        if dom_depth > tree.limits.depth {
+            tree.snapshot.truncated = true;
+            continue;
+        }
+        if visits >= max_visits {
+            tree.snapshot.truncated = true;
+            break;
+        }
+        visits += 1;
         let Ok(Some(role)) = element.string(c"AXRole") else {
             tree.snapshot.truncated = true;
             continue;
@@ -198,13 +229,25 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
             && role.len() < tree.limits.string_bytes
             && tree.can_continue()
         {
-            match element.string(c"AXTitle") {
-                Ok(name) => name,
+            let title = match element.string(c"AXTitle") {
+                Ok(name) => name.filter(|s| !s.trim().is_empty()),
                 Err(Unsupported) => None,
                 Err(_) => {
                     tree.snapshot.truncated = true;
                     None
                 }
+            };
+            if title.is_some() {
+                title
+            } else if tree.can_continue() {
+                // Electron/WebKit icon buttons (e.g. "···", "Go to") expose aria-label via AXDescription.
+                match element.string(c"AXDescription") {
+                    Ok(desc) => desc.filter(|s| !s.trim().is_empty()),
+                    Err(Unsupported) => None,
+                    Err(_) => None,
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -212,25 +255,48 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
         if !tree.can_continue() {
             break;
         }
-        let id = tree.snapshot.nodes.len() as u32;
-        let node = SemanticNode {
-            id,
-            parent,
-            role,
-            protected: state == EntryState::Protected,
-            name,
-            bounds: element.bounds(|| tree.can_continue()),
+        let prune_wrapper = parent.is_some()
+            && state == EntryState::Clear
+            && name.is_none()
+            && is_structural_wrapper_role(&role);
+        let next_parent = if prune_wrapper {
+            parent
+        } else {
+            let id = tree.snapshot.nodes.len() as u32;
+            let node = SemanticNode {
+                id,
+                parent,
+                role,
+                protected: state == EntryState::Protected,
+                name,
+                bounds: element.bounds(|| tree.can_continue()),
+            };
+            if !tree.push(node, state) {
+                continue;
+            }
+            Some(id)
         };
-        if !tree.push(node, state) {
+        if dom_depth >= tree.limits.depth {
             continue;
         }
-        let remaining = tree.limits.nodes - tree.snapshot.nodes.len() - queue.len();
-        if remaining == 0 {
+        let remaining_visits = max_visits.saturating_sub(visits + queue.len());
+        let child_limit = if prune_wrapper {
+            remaining_visits.min(64)
+        } else {
+            (tree.limits.nodes.saturating_sub(tree.snapshot.nodes.len()))
+                .min(remaining_visits)
+                .min(64)
+        };
+        if child_limit == 0 {
             tree.snapshot.truncated = true;
             continue;
         }
-        match element.children(remaining, || tree.can_continue()) {
-            Ok(children) => queue.extend(children.into_iter().map(|child| (Some(id), child))),
+        match element.children(child_limit, || tree.can_continue()) {
+            Ok(children) => queue.extend(
+                children
+                    .into_iter()
+                    .map(|child| (next_parent, dom_depth + 1, child)),
+            ),
             Err(_) => tree.snapshot.truncated = true,
         }
     }

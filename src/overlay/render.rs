@@ -1694,6 +1694,56 @@ impl Renderer {
         marks.damage
     }
 
+    /// Render a crisp, click-through screen-edge border while DeskDive is actively
+    /// driving (`Working` = emerald) or yielded to the user (`Paused` = amber).
+    /// Drawn on the capture-excluded HUD canvas so it never appears in screenshots.
+    pub(crate) fn render_active_control_border(
+        &self,
+        pixels: &mut Pixmap,
+        workspace: Rect,
+        fallback_scale: f32,
+        paused: bool,
+    ) {
+        let color = if paused { ANNOTATE_AMBER } else { EMERALD };
+        let rects: Vec<(Rect, f32)> = if self.displays.is_empty() {
+            vec![(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: workspace.width,
+                    height: workspace.height,
+                },
+                fallback_scale,
+            )]
+        } else {
+            self.displays
+                .iter()
+                .filter_map(|m| {
+                    let b = layout::intersection(m.bounds, workspace)?;
+                    Some((
+                        Rect {
+                            x: b.x - workspace.x,
+                            y: b.y - workspace.y,
+                            width: b.width,
+                            height: b.height,
+                        },
+                        (m.scale_factor as f32).clamp(0.5, 3.0),
+                    ))
+                })
+                .collect()
+        };
+        for (area, s) in rects {
+            let glow_inset = (3.5 * s).round().max(2.0) as u32;
+            let edge_inset = (1.5 * s).round().max(1.0) as u32;
+            if let Some(glow) = rounded(inset(area, glow_inset, glow_inset), 10.0 * s) {
+                stroke(pixels, &glow, alpha(color, 0.24), 7.0 * s);
+            }
+            if let Some(edge) = rounded(inset(area, edge_inset, edge_inset), 10.0 * s) {
+                stroke(pixels, &edge, alpha(color, 0.90), 2.5 * s);
+            }
+        }
+    }
+
     /// Render the Phase 2 Pause & Annotate overlay (warm-amber screen-edge border,
     /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
     pub(crate) fn render_pause_annotate(

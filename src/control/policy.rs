@@ -304,7 +304,22 @@ impl PolicyGate {
         {
             return Err(RefusalCode::StaleContext);
         }
-        if original.target != live.target
+        let target_matches = if live.action.targets_point() {
+            original.target == live.target
+        } else {
+            // Non-spatial keyboard/text actions remain bound to the same window
+            // even while that window animates its size (e.g. Spotlight expanding).
+            original.target.observation == live.target.observation
+                && original.target.anchor == live.target.anchor
+                && original.target.evidence.binding == live.target.evidence.binding
+                && original.target.evidence.topology_revision
+                    == live.target.evidence.topology_revision
+                && original.target.evidence.layout_revision == live.target.evidence.layout_revision
+                && original.target.evidence.source_revision == live.target.evidence.source_revision
+                && original.target.evidence.foreground == live.target.evidence.foreground
+                && original.target.evidence.hit == live.target.evidence.hit
+        };
+        if !target_matches
             || original.destination != live.destination
             || original.action != live.action
         {
@@ -327,7 +342,16 @@ impl PolicyGate {
                 )
             })
         };
-        if finding(&original.entry) != finding(&live.entry) {
+        let upgraded_to_clear = matches!(
+            (&original.entry, &live.entry),
+            (Some(orig), Some(cur))
+                if orig.window == cur.window
+                    && orig.sample.source == cur.sample.source
+                    && orig.sample.state == crate::desktop::EntryState::UnknownFocus
+                    && cur.sample.state == crate::desktop::EntryState::Clear
+                    && cur.sample.reason.is_none()
+        );
+        if finding(&original.entry) != finding(&live.entry) && !upgraded_to_clear {
             return Err(RefusalCode::StaleTarget);
         }
         Ok(bound.decision.combine(local))

@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 pub(super) const FRAME: Duration = Duration::from_millis(40);
 type Point = (i32, i32);
 const ACTION_TTL: Duration = Duration::from_secs(2);
-const TRAIL_LIFE: Duration = Duration::from_millis(700);
+const TRAIL_LIFE: Duration = Duration::from_millis(1100);
+const CLICK_RIPPLE_SECS: f32 = 0.90;
+const TARGET_FADE_SECS: f32 = 0.85;
 const TRAIL_CAPACITY: usize = 64;
 
 /// Independent of the latest-per-kind inbox: keep the bends between frames.
@@ -303,7 +305,7 @@ impl Animation {
 
     pub(super) fn cues(&mut self, now: Instant, animate: bool) -> Cues {
         let elapsed = |start| now.saturating_duration_since(start).as_secs_f32();
-        let fade = self.finished.map_or(0., |t| elapsed(t) / 0.22);
+        let fade = self.finished.map_or(0., |t| elapsed(t) / TARGET_FADE_SECS);
         // The inbox is deliberately lossy. Bound stale locks even if the
         // verifier stalls or ActionFinished is dropped.
         if self
@@ -319,7 +321,7 @@ impl Animation {
         {
             self.target = None;
         }
-        if self.click.is_some_and(|(_, t)| elapsed(t) >= 0.32) {
+        if self.click.is_some_and(|(_, t)| elapsed(t) >= CLICK_RIPPLE_SECS) {
             self.click = None;
         }
         if self
@@ -334,7 +336,9 @@ impl Animation {
                 .target
                 .map(|(target, _)| (target, if animate { 1. - fade } else { 1. })),
             drag: self.drag.map(|(from, to, _)| (from, to)),
-            ripple: self.click.map(|(point, t)| (point, elapsed(t) / 0.32)),
+            ripple: self
+                .click
+                .map(|(point, t)| (point, elapsed(t) / CLICK_RIPPLE_SECS)),
             shortcut: self.shortcut.as_ref().map(|(s, _)| s.clone()),
             ..Default::default()
         }
@@ -567,7 +571,7 @@ fn trail_evicts_oldest_samples_and_expires_at_700_ms() {
     assert_eq!(frame.trail.len(), TRAIL_CAPACITY);
     assert_eq!(frame.trail[0].0, (1, 0));
     let mut frame = Cues::default();
-    trail.paint(now + Duration::from_millis(700), &mut frame);
+    trail.paint(now + Duration::from_millis(1100), &mut frame);
     assert!(frame.trail.is_empty() && frame.landing.is_none());
 }
 

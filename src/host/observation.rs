@@ -95,9 +95,9 @@ impl SemanticSource {
                 self.access.topology_revision,
                 &self.access.excluded_apps,
                 SnapshotLimits {
-                    nodes: 384,
+                    nodes: 160,
                     depth: 28,
-                    string_bytes: 24 * 1024,
+                    string_bytes: 12 * 1024,
                     timeout: SEMANTIC_SNAPSHOT_TIMEOUT,
                 },
             )
