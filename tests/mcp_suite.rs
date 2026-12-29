@@ -3241,3 +3241,49 @@ async fn mcp_action_block_returns_final_observation_and_chains_next_act() {
     assert_eq!(click_result["isError"], false);
     assert_eq!(click_result["structuredContent"]["status"], "executed");
 }
+
+#[tokio::test]
+async fn mcp_action_block_without_return_observation_chains_next_act() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_act",
+                json!({
+                    "update": {
+                        "block": [
+                            {"press_key": {"chord": ["Command", "a"]}},
+                            {"type_text": {"text": "TLE-4586"}}
+                        ]
+                    },
+                    "post_action": "client_managed",
+                    "return_observation": false
+                }),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({
+                    "action": {"click": {"target": target, "button": "left", "count": 1}},
+                    "post_action": "client_managed",
+                    "return_observation": false
+                }),
+            ),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 3);
+    let block_result = &replies[1]["result"];
+    assert_eq!(block_result["isError"], false);
+    let click_result = &replies[2]["result"];
+    assert_eq!(click_result["isError"], false);
+    assert_eq!(click_result["structuredContent"]["status"], "executed");
+}

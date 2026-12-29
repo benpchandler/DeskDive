@@ -1839,6 +1839,11 @@ async fn submission_result(
                 }
                 data["observation_error"] = json!("Post-action observation unavailable");
                 data["retryable"] = json!(false);
+            } else {
+                // Block steps clear Owner::client_observation as they re-anchor between
+                // steps; clear the cached MCP view so subsequent implicit acts use the
+                // live status.observation_id instead of a pre-block observation ID.
+                views.lock().unwrap().last = None;
             }
             return Ok(tool_result(data, aborted));
         }
