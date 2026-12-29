@@ -225,8 +225,10 @@ impl Owner {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
+            self.auto_resume_at = None;
             self.motion.clear();
             self.authority.reactivate();
+            let _ = crate::hud_session::notify_paused_default(false, None);
             if let Some(pause_id) = self.pause.take() {
                 self.emit(SessionFact::SessionResumed {
                     pause_id,
@@ -441,6 +443,7 @@ impl Owner {
                 self.interrupted(InterventionKind::Paused { pause_id, origin });
             } else {
                 self.pause = None;
+                self.auto_resume_at = None;
             }
             self.emit(SessionFact::AuthorityRevoked { epoch });
             self.voice_grant = None;

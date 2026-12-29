@@ -98,6 +98,10 @@ pub enum HudSessionRequest {
     SetAgentNote {
         note: Option<phase2::AgentNote>,
     },
+    SetPaused {
+        paused: bool,
+        reason: Option<String>,
+    },
     EmitCue {
         cue: HudSessionCue,
     },
@@ -145,6 +149,7 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 /// without touching AppKit or ScreenCaptureKit.
 pub trait HudSessionHost: Send + Sync + 'static {
     fn show_status(&self, text: String);
+    fn set_paused(&self, paused: bool, text: String);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
     fn emit_cue(&self, cue: HudSessionCue);
     fn dismiss(&self);
@@ -164,6 +169,10 @@ pub struct NativeHudSessionHost;
 impl HudSessionHost for NativeHudSessionHost {
     fn show_status(&self, text: String) {
         crate::overlay::set_live_hud_status(Some(text));
+    }
+
+    fn set_paused(&self, paused: bool, text: String) {
+        crate::overlay::set_live_hud_paused(paused, Some(text));
     }
 
     fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
@@ -216,6 +225,8 @@ impl HudSessionHost for NativeHudSessionHost {
 struct SessionState {
     armed: bool,
     active: bool,
+    paused: bool,
+    pause_reason: Option<String>,
     current_action: Option<String>,
     last_action: Option<String>,
     last_action_at: Option<Instant>,
@@ -226,6 +237,8 @@ impl SessionState {
         Self {
             armed: true,
             active: false,
+            paused: false,
+            pause_reason: None,
             current_action: None,
             last_action: None,
             last_action_at: None,
@@ -246,6 +259,12 @@ impl SessionState {
     }
 
     fn formatted_hud_text(&self) -> String {
+        if self.paused {
+            return self
+                .pause_reason
+                .clone()
+                .unwrap_or_else(|| "Paused · You have control".into());
+        }
         let pin = crate::control::pin::active_summary();
         if self.active {
             hud_control::format_active_status_with_pin(self.current_action.as_deref(), pin.as_ref())
@@ -418,7 +437,7 @@ mod unix_impl {
                 }
                 _ = ticker.tick() => {
                     let s = state.lock().await;
-                    if s.armed && !s.active && s.last_action_at.is_some() {
+                    if s.armed && !s.active && !s.paused && s.last_action_at.is_some() {
                         let text = s.formatted_hud_text();
                         drop(s);
                         host.show_status(text);
@@ -441,22 +460,44 @@ mod unix_impl {
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetActivity { active, action } => {
-                                let (text, status) = {
+                                let (paused, text, status) = {
                                     let mut s = state.lock().await;
                                     s.active = active;
                                     if active {
                                         s.current_action = action;
                                     } else {
-                                        let completed = action.or_else(|| s.current_action.take());
-                                        if let Some(done) = completed {
-                                            s.last_action = Some(done);
+                                        if !s.paused {
+                                            let completed = action.or_else(|| s.current_action.take());
+                                            if let Some(done) = completed {
+                                                s.last_action = Some(done);
+                                            }
+                                            s.last_action_at = Some(Instant::now());
                                         }
                                         s.current_action = None;
-                                        s.last_action_at = Some(Instant::now());
+                                    }
+                                    (s.paused, s.formatted_hud_text(), s.status(host.hud_window_ids()))
+                                };
+                                if !paused {
+                                    host.show_status(text);
+                                }
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::SetPaused { paused, reason } => {
+                                let (text, status) = {
+                                    let mut s = state.lock().await;
+                                    s.paused = paused;
+                                    s.pause_reason = if paused {
+                                        reason.or_else(|| Some("Paused · You have control".into()))
+                                    } else {
+                                        None
+                                    };
+                                    if paused {
+                                        s.active = false;
+                                        s.current_action = None;
                                     }
                                     (s.formatted_hud_text(), s.status(host.hud_window_ids()))
                                 };
-                                host.show_status(text);
+                                host.set_paused(paused, text);
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetAgentNote { note } => {
@@ -552,6 +593,23 @@ mod unix_impl {
             (HudSessionResponse::Status(s), _) => Ok(s),
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_agent_note reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_paused_at(
+        path: &Path,
+        paused: bool,
+        reason: Option<String>,
+    ) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetPaused { paused, reason },
+            Duration::from_millis(300),
+        )? {
+            (HudSessionResponse::Status(s), _) => Ok(s),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_paused reply: {other:?}"
             ))),
         }
     }
@@ -742,6 +800,16 @@ mod unix_impl {
             .is_some()
     }
 
+    pub fn notify_paused_default(paused: bool, reason: Option<String>) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
+        default_socket_path()
+            .ok()
+            .and_then(|p| set_paused_at(&p, paused, reason).ok())
+            .is_some()
+    }
+
     /// Fast check for whether a resident `hud-session` socket is currently available.
     pub fn is_socket_available() -> bool {
         if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
@@ -832,6 +900,9 @@ mod fallback_impl {
     pub fn notify_agent_note_default(_note: Option<phase2::AgentNote>) -> bool {
         false
     }
+    pub fn notify_paused_default(_paused: bool, _reason: Option<String>) -> bool {
+        false
+    }
     pub fn is_socket_available() -> bool {
         false
     }
@@ -881,6 +952,9 @@ mod tests {
 
     impl HudSessionHost for FakeHudHost {
         fn show_status(&self, text: String) {
+            self.statuses.lock().unwrap().push(text);
+        }
+        fn set_paused(&self, _paused: bool, text: String) {
             self.statuses.lock().unwrap().push(text);
         }
         fn set_agent_note(&self, note: Option<phase2::AgentNote>) {

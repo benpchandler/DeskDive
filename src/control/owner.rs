@@ -133,6 +133,7 @@ pub(super) struct Owner {
     last_escape: Option<InputEvent>,
     motion: intervention::MotionWindow,
     takeover_until: Option<Instant>,
+    auto_resume_at: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -333,6 +334,7 @@ impl Owner {
             last_escape: None,
             motion: Default::default(),
             takeover_until: None,
+            auto_resume_at: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -449,8 +451,17 @@ impl Owner {
             let can_request = self.job.is_none() && self.browser_check.is_none();
             let has_work = self.has_work();
             let entry_watch = self.pending.as_mut().and_then(|p| p.entry_watch.as_mut());
+            let auto_resume = self.auto_resume_at;
             tokio::select! {
                 biased;
+                _ = async { tokio::time::sleep_until(auto_resume.unwrap()).await }, if auto_resume.is_some() => {
+                    self.auto_resume_at = None;
+                    if self.status.state == Paused
+                        && self.status.pause_cause == Some(PauseCause::PhysicalTakeover)
+                    {
+                        let _ = self.resume().await;
+                    }
+                }
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     if has_pending {
                         self.status.pause_cause = Some(PauseCause::Review(ReviewRejection::Expired));

@@ -35,7 +35,7 @@ pub use macos::run_with_appkit;
 pub use native::NativeOverlay as X11Overlay;
 pub use native::{
     NativeOverlay, dismiss_live_hud, emit_live_hud_cue, ensure_live_hud_visible,
-    publish_live_agent_note, set_live_hud_status,
+    publish_live_agent_note, set_live_hud_paused, set_live_hud_status,
 };
 pub use panel::PanelAction;
 pub use render::RenderedScene;

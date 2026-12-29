@@ -144,6 +144,10 @@ enum Command {
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
     SetStatusOverride(Option<Arc<str>>),
+    SetLivePaused {
+        paused: bool,
+        status: Option<Arc<str>>,
+    },
     EmitLiveCue(HudCueKind),
     DismissLiveHud,
     EnsureVisible,
@@ -196,6 +200,26 @@ pub fn set_live_hud_status(status: Option<String>) {
     {
         let _ = tx.send((
             Command::SetStatusOverride(status.map(Arc::from)),
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's paused/amber visual state and status text
+/// (e.g. amber "Paused · You have control" on physical takeover, restoring emerald on resume).
+pub fn set_live_hud_paused(paused: bool, status: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetLivePaused {
+                paused,
+                status: status.map(Arc::from),
+            },
             Box::new(|_| {}),
         ));
         if let Some(wake) = wake {
@@ -1131,9 +1155,23 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::SetStatusOverride(status) => {
                 self.live_status_override = status;
-                let scene = match self.scene.clone() {
+                let mut scene = match self.scene.clone() {
                     Some(scene) => scene,
                     None => self.ready_scene()?,
+                };
+                scene.pill = PillState::Ready;
+                self.present(scene, false)
+            }
+            Command::SetLivePaused { paused, status } => {
+                self.live_status_override = status;
+                let mut scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                scene.pill = if paused {
+                    PillState::Paused
+                } else {
+                    PillState::Ready
                 };
                 self.present(scene, false)
             }

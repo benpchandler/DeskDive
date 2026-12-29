@@ -803,6 +803,9 @@ pub struct ControlConfig {
     /// physical Escape / double-Escape only interrupts active automation,
     /// reviews, or an active takeover window — never an idle Ready session.
     pub ignore_idle_escape: bool,
+    /// When set (standalone MCP), a non-Escape physical takeover yields immediately
+    /// and automatically resumes back to Ready once the user has been idle for this duration.
+    pub auto_resume_on_user_idle: Option<Duration>,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
@@ -863,6 +866,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             memory: Default::default(),
             interrupt_on_external_input: settings.interrupt_on_external_input,
             ignore_idle_escape: false,
+            auto_resume_on_user_idle: None,
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,

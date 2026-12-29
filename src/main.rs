@@ -404,6 +404,7 @@ async fn launch(
     let mut control_config = control::ControlConfig::from(&app);
     if mcp_boot {
         control_config.ignore_idle_escape = true;
+        control_config.auto_resume_on_user_idle = Some(std::time::Duration::from_millis(1800));
     }
     let control = ControlHandle::start_with_runtime(
         control_config,

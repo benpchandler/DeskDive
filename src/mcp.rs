@@ -984,6 +984,40 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl Dispatcher<'_> {
+    /// If the user just took over the mouse/keyboard (yielding automation in standalone MCP),
+    /// hold the tool call open until the user stops interacting and `Owner` auto-resumes to Ready.
+    async fn wait_for_user_idle_resume(&self) {
+        if !self.use_hud_session {
+            return;
+        }
+        let Ok(status) = self.host.status().await else {
+            return;
+        };
+        if status.state != SessionState::Paused
+            || status.pause_cause != Some(control::PauseCause::PhysicalTakeover)
+        {
+            return;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let Ok(st) = self.host.status().await else {
+                break;
+            };
+            if st.state != SessionState::Paused
+                || st.pause_cause != Some(control::PauseCause::PhysicalTakeover)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
     async fn call(&self, request: Value) -> Result<Value, Value> {
         let name = request["name"]
             .as_str()
@@ -994,6 +1028,9 @@ impl Dispatcher<'_> {
             .unwrap_or_else(|| json!({}));
         if !args.is_object() {
             return Err(error(-32602, "Expected an arguments object"));
+        }
+        if matches!(name, "desktop_observe" | "desktop_act") {
+            self.wait_for_user_idle_resume().await;
         }
         let _claim = match &self.call_claim_dir {
             Some(dir) if tool_needs_desktop_claim(name) => {

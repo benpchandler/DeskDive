@@ -427,11 +427,13 @@ impl Owner {
                 }
                 if double {
                     self.last_escape = None;
+                    self.auto_resume_at = None;
                     self.begin_takeover(source, input_class, running);
                     let _ = self.interrupt(Terminated).await;
                     return;
                 }
                 self.last_escape = Some(event);
+                self.auto_resume_at = None;
                 if !matches!(self.status.state, Paused | Terminated) {
                     self.begin_takeover(source, input_class, running);
                     let _ = self.pause_for(cause).await;
@@ -489,6 +491,14 @@ impl Owner {
                 delta != 0 && !owned
             }
         };
+        if physical
+            && self.status.state == Paused
+            && self.auto_resume_at.is_some()
+            && let Some(idle_window) = self.config.auto_resume_on_user_idle
+        {
+            self.auto_resume_at = Some(Instant::now() + idle_window);
+            return;
+        }
         let key_takeover = key_down
             && self.status.state == Running
             && !self.remote.active()
@@ -496,6 +506,13 @@ impl Owner {
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
             self.begin_takeover(source, input_class, running);
             let _ = self.pause_for(cause).await;
+            if physical && let Some(idle_window) = self.config.auto_resume_on_user_idle {
+                self.auto_resume_at = Some(Instant::now() + idle_window);
+                let _ = crate::hud_session::notify_paused_default(
+                    true,
+                    Some("Paused · You have control".into()),
+                );
+            }
         }
     }
 }

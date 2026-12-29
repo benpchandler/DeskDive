@@ -141,6 +141,46 @@ async fn idle_mcp_ignores_escape_while_ready_but_still_interrupts_active_control
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn physical_takeover_yields_and_auto_resumes_after_user_stops() {
+    let io = Arc::new(Harness::default());
+    let cfg = ControlConfig {
+        ignore_idle_escape: true,
+        auto_resume_on_user_idle: Some(Duration::from_millis(1800)),
+        ..config()
+    };
+    let handle = io.start_with_config(cfg).await;
+    handle.command("inspect".into()).await.unwrap();
+
+    // User clicks mouse mid-action -> immediately yields to Paused (PhysicalTakeover).
+    io.physical(InputKind::Button {
+        button: deskdive::desktop::MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+
+    // Still paused after 1.0s (< 1.8s idle window).
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+
+    // User keeps typing -> slides the 1.8s idle window forward.
+    io.physical(InputKind::Key {
+        key: "a".into(),
+        pressed: true,
+    });
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+
+    // Once user stops for >= 1.8s, session automatically resumes to Ready with no manual click.
+    tokio::time::advance(Duration::from_millis(900)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+}
+
 struct Metered {
     io: Arc<Harness>,
     tokens: AtomicU64,
