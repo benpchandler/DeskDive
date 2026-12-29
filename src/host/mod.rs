@@ -195,14 +195,17 @@ impl SubmitOptions {
                         } | Action::Scroll {
                             target: Target::Point(_),
                             ..
-                        }
-                    )
+                        } | Action::Key { .. }
+                            | Action::Text(_)
+                            | Action::Wait(_)
+                    ) | Update::Block(_)
                 )
         {
             return Ok(());
         }
         Err(HostError::Invalid(
-            "Submission options require an MCP point move, click or scroll".into(),
+            "Submission options require an MCP point move, click, scroll, key, text, wait or block"
+                .into(),
         ))
     }
 }

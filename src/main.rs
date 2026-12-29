@@ -405,6 +405,8 @@ async fn launch(
     if mcp_boot {
         control_config.ignore_idle_escape = true;
         control_config.auto_resume_on_user_idle = Some(std::time::Duration::from_millis(1800));
+        control_config.action_block_enabled = true;
+        control_config.post_action_settle = std::time::Duration::from_millis(120);
     }
     let control = ControlHandle::start_with_runtime(
         control_config,

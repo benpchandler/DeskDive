@@ -683,9 +683,27 @@ fn tools() -> Value {
             "label":label
         }
     });
+    let block_step = json!({
+        "type":"object",
+        "minProperties":1,
+        "maxProperties":1,
+        "additionalProperties":false,
+        "properties":{
+            "move":{"type":"object","required":["target"],"properties":{"target":target}},
+            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"],"default":"left"},"count":{"type":"integer","minimum":1,"maximum":255,"default":1}}},
+            "type_text":{"type":"object","required":["text"],"properties":{"text":text}},
+            "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
+            "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
+            "wait":{"type":"object","required":["ms"],"properties":{"ms":number}}
+        }
+    });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{"ready":action,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
-            "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
+        "properties":{
+            "ready":action,
+            "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Run up to 6 optimistic steps in one call (e.g. Cmd+Space, wait 180ms, type_text). Pair with post_action='client_managed' and return_observation=true for a settled post-block frame."},
+            "semantic_action":{"type":"object","required":["intent","target","expected_effect"],
+                "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
+        }});
     json!([
         {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
@@ -700,8 +718,8 @@ fn tools() -> Value {
             "type":"object","properties":{
                 "envelope":envelope,"action":action,"update":update,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
-                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
-                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh JPEG after applying a point move, click or scroll. A missing image does not undo the action."}
+                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks, scrolls, keys, text, waits and blocks, client_managed skips optional verification. Local review and progress checks still apply."},
+                "return_observation":{"type":"boolean","default":false,"description":"Return a compact settled JPEG after applying a point move, click, scroll, key, text, wait or block. A missing image does not undo the action."}
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
@@ -1785,10 +1803,42 @@ async fn submission_result(
         }
         SubmissionOutcome::Block(outcome) => {
             let planned = matches!(outcome, control::BlockOutcome::Planned { .. });
+            let completed = matches!(outcome, control::BlockOutcome::Completed { .. });
             let aborted = matches!(outcome, control::BlockOutcome::Aborted { .. });
             let mut data = control::ResultMsg::Block(outcome).wire_payload();
             if planned {
                 data["executed"] = json!(false);
+            }
+            if return_observation && completed {
+                if let Some(observation) = reply.observation {
+                    let id = observation.observation_id;
+                    let bounds = observation.bounds;
+                    if let Ok((meta, image)) = encode_observation(observation).await {
+                        let mut views = views.lock().unwrap();
+                        let source =
+                            views
+                                .last
+                                .as_ref()
+                                .and_then(|view| view.source)
+                                .and_then(|old| {
+                                    Some(ObservationRef {
+                                        surface_id: old.surface_id,
+                                        observation_id: id.try_into().ok()?,
+                                    })
+                                });
+                        views.last = Some(SentView {
+                            bounds,
+                            id,
+                            source,
+                            token: None,
+                            cropped: false,
+                        });
+                        data["observation"] = meta;
+                        return Ok(image_result(data, image));
+                    }
+                }
+                data["observation_error"] = json!("Post-action observation unavailable");
+                data["retryable"] = json!(false);
             }
             return Ok(tool_result(data, aborted));
         }

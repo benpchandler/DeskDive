@@ -1986,9 +1986,15 @@ impl Owner {
         // Always refresh immediately when this input could trigger the halt.
         work.post_action = reply.options.post_action;
         work.entry = entry;
+        let has_more_block_steps = self
+            .block
+            .as_ref()
+            .is_some_and(block::BlockRun::has_remaining);
+        let capture_post = reply.options.return_observation && !has_more_block_steps;
+        let post_action_settle = self.config.post_action_settle;
         let managed = work.post_action == PostAction::ClientManaged;
         let defer = self.progress.can_defer()
-            && !reply.options.return_observation
+            && !capture_post
             && (managed
                 || (approval.is_some()
                     && reply.tool.is_none()
@@ -2031,11 +2037,17 @@ impl Owner {
                     return Ok(result);
                 }
                 if waits
-                    && reply.tool.is_some()
+                    && (reply.tool.is_some() || capture_post)
                     && let ResultMsg::Executed { receipt, .. } = result
-                    && let Err(failure) = work.after(receipt).await
                 {
-                    return Ok(failure);
+                    match work.after(receipt).await {
+                        Ok(after) => {
+                            if capture_post && (reply.local() || reply.external) {
+                                reply.post_frame = Some(Box::new(after));
+                            }
+                        }
+                        Err(failure) => return Ok(failure),
+                    }
                 }
                 if let Some(before) = before {
                     if fixed.is_some() && matches!(result, ResultMsg::AppliedUnverified { .. }) {
@@ -2054,16 +2066,22 @@ impl Owner {
                         && work.continuous
                         && matches!(result, ResultMsg::Executed { receipt, .. } if work.last.as_ref().is_some_and(
                             |after| after.observation_id != before.observation_id
-                                && (!reply.options.return_observation || after.captured_at >= receipt.completed_at)
+                                && (!capture_post || after.captured_at >= receipt.completed_at)
                         ));
                     // Verified actions already captured their post-action observation.
-                    if !already_refreshed
-                        && let ResultMsg::Executed { receipt, .. } = result
-                        && let Err(failure) = work.after(receipt).await
-                    {
-                        // A missing compulsory sample cannot buy another action.
-                        progress = Some(gate::ActionProgress::Compared(false));
-                        return Ok(failure);
+                    if !already_refreshed && let ResultMsg::Executed { receipt, .. } = result {
+                        if capture_post && !post_action_settle.is_zero() {
+                            work.wait(async {
+                                tokio::time::sleep(post_action_settle).await;
+                                Ok::<(), ControlError>(())
+                            })
+                            .await?;
+                        }
+                        if let Err(failure) = work.after(receipt).await {
+                            // A missing compulsory sample cannot buy another action.
+                            progress = Some(gate::ActionProgress::Compared(false));
+                            return Ok(failure);
+                        }
                     }
                     if matches!(
                         result,
@@ -2073,7 +2091,7 @@ impl Owner {
                     ) && let Some(after) = &work.last
                         && before.observation_id != after.observation_id
                     {
-                        if reply.options.return_observation && (reply.local() || reply.external) {
+                        if capture_post && (reply.local() || reply.external) {
                             reply.post_frame = Some(Box::new(after.clone()));
                         }
                         let made_progress = gate::progressed_for(is_move, &before, after);

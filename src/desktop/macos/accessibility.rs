@@ -4,6 +4,7 @@ use crate::desktop::semantic::ax::Element;
 use core_graphics::display::{CFArrayGetCount, CFArrayGetValueAtIndex};
 
 unsafe extern "C" {
+    static kCFBooleanTrue: CFRef;
     fn AXUIElementCopyAttributeValues(
         element: CFRef,
         attribute: CFRef,
@@ -11,6 +12,7 @@ unsafe extern "C" {
         max_values: isize,
         values: *mut CFRef,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFRef, attribute: CFRef, value: CFRef) -> i32;
     fn CFArrayGetTypeID() -> usize;
     fn CFRetain(value: CFRef) -> CFRef;
 }
@@ -65,7 +67,16 @@ pub(in crate::desktop) fn root(
 ) -> Result<(WindowIdentity, impl Element), ProtectedEntryReason> {
     check_trust()?;
     let _pool = objc::Pool::new();
-    let (_, focus) = OwnedCF::system()?.foreground()?;
+    let (app, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
+    // Enable Chromium/Electron live DOM accessibility trees (e.g. Tuile, VS Code, Antigravity).
+    unsafe {
+        let key =
+            CFStringCreateWithCString(std::ptr::null(), c"AXManualAccessibility".as_ptr(), UTF8);
+        if !key.is_null() {
+            let key = OwnedCF(key);
+            let _ = AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue);
+        }
+    }
     let window = identity(&focus, bundle)?;
     Ok((
         window,

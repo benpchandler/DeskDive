@@ -12,7 +12,7 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 pub struct ActionBlock(Vec<ActionBlockStep>);
 
 impl ActionBlock {
-    pub const MAX_STEPS: usize = 3;
+    pub const MAX_STEPS: usize = 6;
 
     pub fn new(steps: Vec<ActionBlockStep>) -> Result<Self, ControlError> {
         let block = Self(steps);
@@ -140,6 +140,10 @@ impl BlockRun {
 
     pub fn index(&self) -> u8 {
         (self.total - self.remaining.len() - 1) as u8
+    }
+
+    pub fn has_remaining(&self) -> bool {
+        self.remaining.len() > 0
     }
 
     pub fn observation_id(&self) -> Option<u64> {

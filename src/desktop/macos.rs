@@ -366,10 +366,25 @@ impl OwnedCF {
     }
 
     fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        self.foreground_inner(false)
+    }
+
+    fn foreground_for_snapshot(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        self.foreground_inner(true)
+    }
+
+    fn foreground_inner(
+        &self,
+        allow_main_fallback: bool,
+    ) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
         let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
         let app = protected::ax_focused_application(status, value)?.element()?;
         let pid = app.pid()?;
-        let window = app.required_element(c"AXFocusedWindow")?;
+        let window = match app.required_element(c"AXFocusedWindow") {
+            Ok(w) => w,
+            Err(_) if allow_main_fallback => app.required_element(c"AXMainWindow")?,
+            Err(err) => return Err(err),
+        };
         if window.pid()? != pid {
             return Err(QueryFailed);
         }

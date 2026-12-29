@@ -1174,9 +1174,7 @@ async fn non_default_options_are_only_for_mcp_point_moves_clicks_and_scrolls() {
     ];
     for update in [
         json!({"ready":{"move":{"target":{"query":"File"}}}}),
-        json!({"ready":{"text":"type"}}),
         json!({"ready":{"drag":{"from":point,"to":point}}}),
-        json!({"block":[{"type_text":{"text":"one"}},{"type_text":{"text":"two"}}]}),
         json!({"semantic_action":{"intent":"launch_app","target":"Notes","expected_effect":"opened"}}),
     ] {
         requests.push(call(
@@ -3184,4 +3182,62 @@ async fn standalone_mcp_stays_alive_on_pause_until_stop_or_eof() {
         .unwrap()
         .unwrap();
     drop((cli_w, lines));
+}
+
+#[tokio::test]
+async fn mcp_action_block_returns_final_observation_and_chains_next_act() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_act",
+                json!({
+                    "update": {
+                        "block": [
+                            {"press_key": {"chord": ["Command", "Space"]}},
+                            {"wait": {"ms": 1}},
+                            {"type_text": {"text": "Tuile"}}
+                        ]
+                    },
+                    "post_action": "client_managed",
+                    "return_observation": true
+                }),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({
+                    "action": {"click": {"target": target, "button": "left", "count": 1}},
+                    "post_action": "client_managed"
+                }),
+            ),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 3);
+    let block_result = &replies[1]["result"];
+    assert_eq!(block_result["isError"], false);
+    let content = block_result["content"].as_array().unwrap();
+    assert_eq!(
+        content.len(),
+        2,
+        "block with return_observation=true should include compact JPEG content"
+    );
+    let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["status"], "block");
+    assert_eq!(meta["outcome"]["status"], "completed");
+    assert_eq!(meta["outcome"]["completed_steps"], 3);
+    assert!(meta["observation"]["observation_id"].is_u64());
+
+    let click_result = &replies[2]["result"];
+    assert_eq!(click_result["isError"], false);
+    assert_eq!(click_result["structuredContent"]["status"], "executed");
 }

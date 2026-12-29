@@ -183,7 +183,10 @@ impl Observations {
             access,
             coordinator,
         };
-        let snapshot = source.snapshot().await.map_err(|_| unavailable())?;
+        let snapshot = source
+            .snapshot()
+            .await
+            .map_err(|err| HostError::Unavailable(format!("semantic_only unavailable: {err}")))?;
         control.publish_semantic(source, snapshot.clone()).await?;
         Ok(ExternalReply::Semantic(snapshot))
     }
