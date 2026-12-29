@@ -109,6 +109,38 @@ async fn reset_cannot_clear_takeover_or_break_double_escape() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_mcp_ignores_escape_while_ready_but_still_interrupts_active_control() {
+    let io = Arc::new(Harness::default());
+    let cfg = ControlConfig {
+        ignore_idle_escape: true,
+        ..config()
+    };
+    let handle = io.start_with_config(cfg).await;
+    let escape = || {
+        io.physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        })
+    };
+
+    // Single and rapid double Escape while completely idle must not pause or terminate MCP.
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+    escape();
+    escape();
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+
+    // Once active automation starts, Escape must immediately pause and double-Escape terminate.
+    handle.command("inspect".into()).await.unwrap();
+    escape();
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+    escape();
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+}
+
 struct Metered {
     io: Arc<Harness>,
     tokens: AtomicU64,

@@ -799,6 +799,10 @@ pub struct ControlConfig {
     pub surface: crate::config::SurfaceSettings,
     pub screenshots: crate::config::ScreenshotSettings,
     pub interrupt_on_external_input: bool,
+    /// When true (standalone MCP servers that sit idle between tool calls),
+    /// physical Escape / double-Escape only interrupts active automation,
+    /// reviews, or an active takeover window — never an idle Ready session.
+    pub ignore_idle_escape: bool,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
@@ -858,6 +862,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             screenshots: Default::default(),
             memory: Default::default(),
             interrupt_on_external_input: settings.interrupt_on_external_input,
+            ignore_idle_escape: false,
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,

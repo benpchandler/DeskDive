@@ -411,12 +411,21 @@ impl Owner {
         };
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
-                if self
+                let double = self
                     .last_escape
                     .as_ref()
                     .and_then(|last| event.interval_since(last))
-                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
-                {
+                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW);
+                let idle_mcp = self.config.ignore_idle_escape
+                    && !running
+                    && self.status.state == Ready
+                    && self.pending.is_none()
+                    && self.remote.inflight.is_none()
+                    && self.job.is_none();
+                if idle_mcp && !double {
+                    return;
+                }
+                if double {
                     self.last_escape = None;
                     self.begin_takeover(source, input_class, running);
                     let _ = self.interrupt(Terminated).await;
