@@ -257,12 +257,16 @@ const ACTIVE_HOLD_WINDOW: Duration = Duration::from_secs(10);
 /// Keep an explicit `hud_progress` step active while the agent thinks or inspects
 /// results before automatically settling back to quiet `Ready`.
 const PROGRESS_HOLD_WINDOW: Duration = Duration::from_secs(25);
+/// Auto-clear amber "Paused · You have control" if no client refreshes or clears
+/// the pause (e.g. a short-lived MCP client yielded on takeover and then exited).
+const PAUSED_HOLD_WINDOW: Duration = Duration::from_secs(4);
 
 struct SessionState {
     armed: bool,
     active: bool,
     active_hold_until: Option<Instant>,
     paused: bool,
+    paused_until: Option<Instant>,
     pause_reason: Option<String>,
     current_action: Option<String>,
     last_action: Option<String>,
@@ -278,6 +282,7 @@ impl SessionState {
             active: false,
             active_hold_until: None,
             paused: false,
+            paused_until: None,
             pause_reason: None,
             current_action: None,
             last_action: None,
@@ -304,11 +309,18 @@ impl SessionState {
     }
 
     fn clear_expired_hold(&mut self) -> bool {
+        let now = Instant::now();
+        if self.paused && self.paused_until.is_some_and(|until| now >= until) {
+            self.paused = false;
+            self.paused_until = None;
+            self.pause_reason = None;
+            return true;
+        }
         if !self.active
             && !self.paused
             && self
                 .active_hold_until
-                .is_some_and(|until| Instant::now() >= until)
+                .is_some_and(|until| now >= until)
         {
             self.active_hold_until = None;
             self.progress = None;
@@ -622,6 +634,8 @@ mod unix_impl {
                                 let (working, text, progress, status) = {
                                     let mut s = state.lock().await;
                                     s.paused = paused;
+                                    s.paused_until =
+                                        paused.then(|| Instant::now() + PAUSED_HOLD_WINDOW);
                                     s.pause_reason = if paused {
                                         reason.or_else(|| Some("Paused · You have control".into()))
                                     } else {

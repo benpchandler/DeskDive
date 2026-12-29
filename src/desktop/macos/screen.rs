@@ -1419,6 +1419,16 @@ pub(super) fn front_window(
     unsafe extern "C" {
         fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
     }
+    let rects_overlap = |a: CGRect, b: CGRect| -> bool {
+        a.size.width > 0.0
+            && a.size.height > 0.0
+            && b.size.width > 0.0
+            && b.size.height > 0.0
+            && a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    };
     let _pool = Pool::new();
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
@@ -1491,7 +1501,7 @@ pub(super) fn front_window(
                             && id != 0
                             && let Some((ax_pid, ax_frame)) = elevated_focus()
                             && ax_pid == pid
-                            && CGRectEqualToRect(rect, ax_frame)
+                            && (CGRectEqualToRect(rect, ax_frame) || rects_overlap(rect, ax_frame))
                         {
                             let string = |key| {
                                 let text = msg!(value(key), c"UTF8String", *const c_char);
@@ -1534,7 +1544,7 @@ pub(super) fn front_window(
                     && let Some(rect) = window_rect(*dict)
                     && let Some((ax_pid, ax_frame)) = elevated_focus()
                     && ax_pid == pid
-                    && CGRectEqualToRect(rect, ax_frame)
+                    && (CGRectEqualToRect(rect, ax_frame) || rects_overlap(rect, ax_frame))
                 {
                     let string = |key| {
                         let text = msg!(value(key), c"UTF8String", *const c_char);
