@@ -92,6 +92,7 @@ pub enum UnknownTextFocus {
     #[default]
     Block,
     Confirm,
+    Allow,
 }
 
 /// Stamped at ingress, never deserialized from a tool call or IPC payload.

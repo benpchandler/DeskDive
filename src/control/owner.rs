@@ -1829,6 +1829,10 @@ impl Owner {
             }
             match run.advance(result, self.status.state) {
                 std::ops::ControlFlow::Continue(next) => {
+                    // Re-anchor subsequent block steps to the live foreground window
+                    // so focus-changing sequences (e.g. Cmd+Space -> wait -> type_text)
+                    // do not fail with stale_target against the pre-block window.
+                    self.last = None;
                     self.block = Some(run);
                     self.admit(next, reply);
                     return;

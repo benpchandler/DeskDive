@@ -244,15 +244,19 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> CFRef;
+    fn AXUIElementCreateApplication(pid: i32) -> CFRef;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFRef, attribute: CFRef, value: CFRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFRef;
+    fn CFRetain(value: CFRef) -> CFRef;
     fn CFRelease(value: CFRef);
     fn CFEqual(a: CFRef, b: CFRef) -> u8;
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
@@ -282,6 +286,37 @@ impl OwnedCF {
             return Err(QueryFailed);
         }
         Self(system).element()
+    }
+
+    fn application(pid: i32) -> Result<Self, ProtectedEntryReason> {
+        if pid <= 0 {
+            return Err(QueryFailed);
+        }
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return Err(QueryFailed);
+        }
+        Self(app).element()
+    }
+
+    fn retain_clone(&self) -> Self {
+        Self(unsafe { CFRetain(self.0) })
+    }
+
+    /// Ask Chromium/Electron apps (Tuile, VS Code, Slack, Antigravity, Grok Bot)
+    /// to expose their live DOM accessibility tree and focused controls.
+    fn enable_manual_accessibility(&self) {
+        unsafe {
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXManualAccessibility".as_ptr(),
+                UTF8,
+            );
+            if !key.is_null() {
+                let key = Self(key);
+                let _ = AXUIElementSetAttributeValue(self.0, key.0, kCFBooleanTrue);
+            }
+        }
     }
 
     fn element(self) -> Result<Self, ProtectedEntryReason> {
@@ -377,13 +412,24 @@ impl OwnedCF {
         &self,
         allow_main_fallback: bool,
     ) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
-        let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
-        let app = protected::ax_focused_application(status, value)?.element()?;
+        let app = match self
+            .copy_attribute(c"AXFocusedApplication")
+            .and_then(|(status, value)| protected::ax_focused_application(status, value)?.element())
+        {
+            Ok(app) => app,
+            // On macOS 27 headless worker threads, system-wide AXFocusedApplication can
+            // return kAXErrorCannotComplete (-25204) even while per-PID AX works cleanly.
+            Err(_) => {
+                let pid = screen::frontmost_app_pid_fallback().ok_or(QueryFailed)?;
+                Self::application(pid)?
+            }
+        };
+        app.enable_manual_accessibility();
         let pid = app.pid()?;
         let window = match app.required_element(c"AXFocusedWindow") {
             Ok(w) => w,
             Err(_) if allow_main_fallback => app.required_element(c"AXMainWindow")?,
-            Err(err) => return Err(err),
+            Err(err) => app.required_element(c"AXMainWindow").map_err(|_| err)?,
         };
         if window.pid()? != pid {
             return Err(QueryFailed);
@@ -456,7 +502,7 @@ impl OwnedCF {
                     && CGRectEqualToRect(frame, rect);
                 if layer == 0 {
                     if !rect_matches {
-                        return Err(QueryFailed);
+                        continue;
                     }
                     let id = msg!(
                         value(window::kCGWindowNumber.cast()),

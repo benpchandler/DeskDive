@@ -112,18 +112,23 @@ impl PolicyState {
         }
         if self.platform == EntryPlatform::MacOs {
             // Only AX can report genuine dual-source NoValue, with a stable
-            // application and window for the trusted local confirmation card.
-            if self.unknown_text_focus == UnknownTextFocus::Confirm
-                && matching.is_some_and(|e| {
-                    e.sample.state == EntryState::UnknownFocus
-                        && e.sample.reason == Some(EntryReason::NoValue)
-                })
-                && request.app().is_some()
+            // application and window (and IsSecureEventInputEnabled == 0,
+            // no AXSecureTextField).
+            if matching.is_some_and(|e| {
+                e.sample.state == EntryState::UnknownFocus
+                    && e.sample.reason == Some(EntryReason::NoValue)
+            }) && request.app().is_some()
             {
-                return Ok(RequireReview {
-                    source: super::ReviewSource::EntryEvidence,
-                    reason: super::ReviewReason::UnknownFocus,
-                });
+                match self.unknown_text_focus {
+                    UnknownTextFocus::Allow => return Ok(Pass),
+                    UnknownTextFocus::Confirm => {
+                        return Ok(RequireReview {
+                            source: super::ReviewSource::EntryEvidence,
+                            reason: super::ReviewReason::UnknownFocus,
+                        });
+                    }
+                    UnknownTextFocus::Block => {}
+                }
             }
         } else if sample.is_none_or(|s| s.state == EntryState::Unavailable) {
             return Ok(Pass);

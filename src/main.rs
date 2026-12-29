@@ -407,6 +407,7 @@ async fn launch(
         control_config.auto_resume_on_user_idle = Some(std::time::Duration::from_millis(1800));
         control_config.action_block_enabled = true;
         control_config.post_action_settle = std::time::Duration::from_millis(120);
+        control_config.unknown_text_focus = control::UnknownTextFocus::Allow;
     }
     let control = ControlHandle::start_with_runtime(
         control_config,

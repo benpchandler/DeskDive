@@ -4,7 +4,6 @@ use crate::desktop::semantic::ax::Element;
 use core_graphics::display::{CFArrayGetCount, CFArrayGetValueAtIndex};
 
 unsafe extern "C" {
-    static kCFBooleanTrue: CFRef;
     fn AXUIElementCopyAttributeValues(
         element: CFRef,
         attribute: CFRef,
@@ -12,7 +11,6 @@ unsafe extern "C" {
         max_values: isize,
         values: *mut CFRef,
     ) -> i32;
-    fn AXUIElementSetAttributeValue(element: CFRef, attribute: CFRef, value: CFRef) -> i32;
     fn CFArrayGetTypeID() -> usize;
     fn CFRetain(value: CFRef) -> CFRef;
 }
@@ -49,8 +47,25 @@ pub(in crate::desktop) fn entry(
     let _pool = objc::Pool::new();
     let system = OwnedCF::system()?;
     let (app, before) = system.foreground()?;
-    let system_focus = system.focused_control(&before);
     let app_focus = app.focused_control(&before);
+    let system_focus = match system.focused_control(&before) {
+        // On macOS 27 headless worker threads, system-wide AXFocusedUIElement can
+        // return kAXErrorCannotComplete (-25204) while per-PID AX succeeds.
+        // Never downgrade a Protected (SecureField/SecureInput) finding.
+        Err(QueryFailed)
+            if !matches!(
+                app_focus,
+                Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput)
+            ) =>
+        {
+            match &app_focus {
+                Ok(Some(ctrl)) => Ok(Some(ctrl.retain_clone())),
+                Ok(None) => Ok(None),
+                Err(err) => Err(*err),
+            }
+        }
+        other => other,
+    };
     let (_, after) = system.foreground()?;
     check_trust()?;
     let window = identity(&before, bundle)?;
@@ -67,16 +82,7 @@ pub(in crate::desktop) fn root(
 ) -> Result<(WindowIdentity, impl Element), ProtectedEntryReason> {
     check_trust()?;
     let _pool = objc::Pool::new();
-    let (app, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
-    // Enable Chromium/Electron live DOM accessibility trees (e.g. Tuile, VS Code, Antigravity).
-    unsafe {
-        let key =
-            CFStringCreateWithCString(std::ptr::null(), c"AXManualAccessibility".as_ptr(), UTF8);
-        if !key.is_null() {
-            let key = OwnedCF(key);
-            let _ = AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue);
-        }
-    }
+    let (_, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
     let window = identity(&focus, bundle)?;
     Ok((
         window,

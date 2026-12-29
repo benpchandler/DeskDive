@@ -1366,6 +1366,36 @@ fn ax_focused_elevated_window(top_layer0_pid: Option<i32>) -> Option<(i32, CGRec
     }
 }
 
+/// Live fallback PID for macOS 27 worker threads where system-wide
+/// `AXFocusedApplication` returns `kAXErrorCannotComplete` (-25204).
+pub(super) fn frontmost_app_pid_fallback() -> Option<i32> {
+    let _pool = Pool::new();
+    let ws = unsafe { msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id) };
+    let fm = unsafe { msg!(ws, c"frontmostApplication", objc::Id) };
+    if !fm.is_null() {
+        let pid = unsafe { msg!(fm, c"processIdentifier", i32) };
+        if pid > 0 {
+            return Some(pid);
+        }
+    }
+    let self_pid = std::process::id() as i32;
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    for dict in &list {
+        let layer = unsafe { msg!(CFDictionaryGetValue(*dict, window::kCGWindowLayer.cast()), c"intValue", i32) };
+        if layer != 0 {
+            continue;
+        }
+        let pid = unsafe { msg!(CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast()), c"intValue", i32) };
+        if pid > 0 && pid != self_pid && !is_resident_hud_pid(pid) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 // Quartz returns front-to-back dictionaries. For an effect edge, every window
 // above the foreground that covers the actual anchor is a potential occluder.
 pub(super) fn front_window(

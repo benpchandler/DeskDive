@@ -204,12 +204,12 @@ impl SafetyAdmission {
             work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
         }
         let entry = &work.entry;
+        let allow_unknown_focus = work.policy.allows_unknown_focus();
         let floor = if node_review
             || mode == ExecutionMode::StepConfirm
-            || matches!(
-                entry,
-                Some(TextEntryEvidence::UnknownFocus { .. } | TextEntryEvidence::Protected)
-            )
+            || matches!(entry, Some(TextEntryEvidence::Protected))
+            || (!allow_unknown_focus
+                && matches!(entry, Some(TextEntryEvidence::UnknownFocus { .. })))
             || (matches!(entry, Some(TextEntryEvidence::Unavailable))
                 && work.policy.requires_clear())
         {

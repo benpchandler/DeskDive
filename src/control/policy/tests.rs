@@ -142,6 +142,13 @@ async fn entry_policy_preserves_platform_floors_and_strict_overrides_review() {
                 Deny(EntryEvidenceRequired)
             };
             assert_eq!(local(&gate, &mut state, req.clone()).await, expected);
+            state.unknown_text_focus = UnknownTextFocus::Allow;
+            let expected_allow = if platform == EntryPlatform::MacOs && !strict {
+                Pass
+            } else {
+                Deny(EntryEvidenceRequired)
+            };
+            assert_eq!(local(&gate, &mut state, req.clone()).await, expected_allow);
             req.entry.as_mut().unwrap().sample.reason = Some(EntryReason::QueryFailed);
             assert_eq!(
                 local(&gate, &mut state, req.clone()).await,
