@@ -1,4 +1,4 @@
-//! Phase 1 macOS Control HUD state model, FIFO task queue, MCP action readout,
+//! Control HUD state model, FIFO task queue, MCP action readout,
 //! and click-through onscreen target highlight geometry.
 
 use std::collections::VecDeque;
@@ -99,33 +99,33 @@ impl TaskQueue {
     }
 }
 
-/// 5 core operational states matching deskdive-hud-states-v3.png.
+/// Five core operational states of the Control HUD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudControlState {
-    /// State 01 · LAUNCHER / IDLE — frosted capsule pill (~392x40), hollow idle
+    /// Launcher / Idle — frosted capsule pill (~392x40), hollow idle
     /// ring, "Ask DeskDive…" text input, ⌥Space hint, monochrome mic toggle.
     LauncherIdle {
         draft: String,
-        voice_phase2_notice: bool,
+        voice_unavailable_notice: bool,
     },
-    /// State 02 · ACTIVE — top-right 40px frosted capsule pill with emerald dot,
-    /// live action readout, Pause & Annotate hook, Take Control, Stop, chevron.
+    /// Active — top-right 40px frosted capsule pill with emerald dot,
+    /// live action readout, Pause & Annotate button, Take Control, Stop, chevron.
     Active {
         action_readout: String,
         last_completed: Option<String>,
     },
-    /// State 03 · PAUSED / USER IN CONTROL — amber dot, "Paused — You have control",
+    /// Paused / User in Control — amber dot, "Paused — You have control",
     /// primary dark Resume button, muted Stop button.
     PausedUserControl,
-    /// State 04 · CONFIRM GATE — compact 14px-radius card with amber dot +
+    /// Confirm Gate — compact 14px-radius card with amber dot +
     /// "Confirm action", app tag, literal gated action/target, Allow / Take Control / Deny.
     ConfirmGate {
         app_name: Option<String>,
         action_summary: String,
     },
-    /// State 05 · EXPANDED DRAWER + TASK QUEUE (no mini screen-preview thumbnail) —
-    /// locked 40px Active header, 2-line live log, 1px hairline, QUEUE · N list with
-    /// remove buttons, and bottom "Queue next task…" input + mic toggle.
+    /// Expanded Drawer + Task Queue — locked 40px Active header, 2-line live log,
+    /// 1px hairline, `QUEUE · N` list with remove buttons, and bottom
+    /// "Queue next task…" input + mic toggle.
     ExpandedDrawer {
         action_readout: String,
         last_completed: Option<String>,
@@ -134,8 +134,8 @@ pub enum HudControlState {
 }
 
 impl HudControlState {
-    /// Derive the visual control HUD state from the underlying session PillState
-    /// and Phase 1 HUD metadata.
+    /// Derive the visual control HUD state from the underlying session `PillState`
+    /// and HUD metadata.
     pub fn from_session(
         pill: &PillState,
         drawer_expanded: bool,
@@ -143,7 +143,7 @@ impl HudControlState {
         last_completed: Option<&str>,
         queue: &[QueuedTask],
         draft: &str,
-        voice_phase2_notice: bool,
+        voice_unavailable_notice: bool,
     ) -> Self {
         match pill {
             PillState::Ready
@@ -151,7 +151,7 @@ impl HudControlState {
             | PillState::Editing
             | PillState::Terminated => Self::LauncherIdle {
                 draft: draft.to_owned(),
-                voice_phase2_notice,
+                voice_unavailable_notice,
             },
             PillState::Paused => Self::PausedUserControl,
             PillState::Reviewing(prompt) => Self::from_review(prompt),
@@ -204,7 +204,7 @@ pub fn mcp_hud_should_be_visible(headless: bool, can_capture: bool, style: HudSt
     !headless && can_capture && style != HudStyle::TrayOnly
 }
 
-/// Format a concise live action readout for the State 02 / State 05 pill header.
+/// Format a concise live action readout for the active pill and drawer header.
 pub fn format_action_readout(phase: Option<HudPhase>, target: Option<&str>) -> String {
     let verb = match phase {
         Some(HudPhase::Thinking) => "Thinking",
@@ -536,12 +536,12 @@ mod tests {
     }
 
     #[test]
-    fn hud_control_state_covers_all_five_v3_states() {
+    fn hud_control_state_covers_all_five_states() {
         let mut q = TaskQueue::new();
         let queued = q.enqueue("Rotate Staging Webhook key").unwrap();
         let list = q.list();
 
-        // State 01: Launcher / Idle
+        // Launcher / Idle
         let s1 = HudControlState::from_session(
             &PillState::Ready,
             false,
@@ -553,7 +553,7 @@ mod tests {
         );
         assert!(matches!(s1, HudControlState::LauncherIdle { .. }));
 
-        // State 02: Active
+        // Active
         let s2 = HudControlState::from_session(
             &PillState::Running,
             false,
@@ -571,7 +571,7 @@ mod tests {
             }
         );
 
-        // State 03: Paused / User in Control
+        // Paused / User in Control
         let s3 = HudControlState::from_session(
             &PillState::Paused,
             true,
@@ -583,7 +583,7 @@ mod tests {
         );
         assert_eq!(s3, HudControlState::PausedUserControl);
 
-        // State 04: Confirm Gate
+        // Confirm Gate
         let prompt = ReviewPrompt {
             review_id: 7,
             presentation_id: 11,
@@ -616,7 +616,7 @@ mod tests {
             }
         );
 
-        // State 05: Expanded Drawer + Task Queue (no mini-preview)
+        // Expanded Drawer + Task Queue
         let s5 = HudControlState::from_session(
             &PillState::Running,
             true,
@@ -692,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn pill_layout_hit_tests_phase1_controls() {
+    fn pill_layout_hit_tests_hud_controls() {
         use crate::desktop::InputSource;
         use crate::overlay::{OverlayEvent, PillLayout, Scene};
 

@@ -530,7 +530,7 @@ impl<'a> Dispatcher<'a> {
     fn take_pending_user_replies(
         &self,
         bubble_id: Option<String>,
-    ) -> Vec<crate::overlay::phase2::BubbleReply> {
+    ) -> Vec<crate::overlay::bubbles::BubbleReply> {
         if let Some(sock) = self.hud_socket_path(false) {
             #[cfg(unix)]
             {
@@ -565,7 +565,7 @@ impl<'a> Dispatcher<'a> {
                 let _ = crate::hud_session::set_owner_status_at(
                     &sock,
                     self.owner_id.clone(),
-                    crate::overlay::phase2::BubbleAgentStatus::Idle,
+                    crate::overlay::bubbles::BubbleAgentStatus::Idle,
                 );
                 return;
             }
@@ -576,7 +576,7 @@ impl<'a> Dispatcher<'a> {
         }
         MCP_BUBBLES.lock().unwrap().set_owner_status(
             &self.owner_id,
-            crate::overlay::phase2::BubbleAgentStatus::Idle,
+            crate::overlay::bubbles::BubbleAgentStatus::Idle,
         );
     }
 
@@ -953,12 +953,12 @@ fn tools() -> Value {
     ])
 }
 
-static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::phase2::AgentNoteStore>> =
-    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::AgentNoteStore::new()));
-static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::phase2::TeleprompterState>> =
-    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::TeleprompterState::new()));
-static MCP_BUBBLES: std::sync::LazyLock<Mutex<crate::overlay::phase2::MessageBubbleStore>> =
-    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::MessageBubbleStore::new()));
+static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::surfaces::AgentNoteStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::surfaces::AgentNoteStore::new()));
+static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::surfaces::TeleprompterState>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::surfaces::TeleprompterState::new()));
+static MCP_BUBBLES: std::sync::LazyLock<Mutex<crate::overlay::bubbles::MessageBubbleStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::bubbles::MessageBubbleStore::new()));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1175,7 +1175,7 @@ fn handle_mcp_window_attention(args: Value, use_hud_session: bool) -> Result<Val
                     ));
                 }
             };
-            Some(crate::overlay::phase2::WindowAttention {
+            Some(crate::overlay::surfaces::WindowAttention {
                 bounds,
                 app: resolved_app,
                 label: req.label,
@@ -1212,7 +1212,7 @@ struct McpBubbleArgs {
     title: Option<String>,
     body: Option<String>,
     #[serde(default)]
-    tone: crate::overlay::phase2::BubbleTone,
+    tone: crate::overlay::bubbles::BubbleTone,
     #[serde(default)]
     wait_reply: bool,
     timeout_secs: Option<u64>,
@@ -1237,7 +1237,7 @@ async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
             dispatcher
                 .has_pushed_bubble
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let spec = crate::overlay::phase2::BubblePushSpec {
+            let spec = crate::overlay::bubbles::BubblePushSpec {
                 id: req.id.clone(),
                 title: req.title.clone(),
                 body,
@@ -1245,9 +1245,9 @@ async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
                 owner_id: Some(owner_id.clone()),
                 agent_label: dispatcher.active_model_label(),
                 status: if req.wait_reply {
-                    crate::overlay::phase2::BubbleAgentStatus::Waiting
+                    crate::overlay::bubbles::BubbleAgentStatus::Waiting
                 } else {
-                    crate::overlay::phase2::BubbleAgentStatus::Active
+                    crate::overlay::bubbles::BubbleAgentStatus::Active
                 },
                 parent_app_pid: dispatcher.parent_app.as_ref().map(|(pid, _)| *pid),
                 parent_app_name: dispatcher.parent_app.as_ref().map(|(_, name)| name.clone()),
@@ -1489,7 +1489,7 @@ async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
 
 fn attach_pending_user_replies(
     result: &mut Value,
-    replies: Vec<crate::overlay::phase2::BubbleReply>,
+    replies: Vec<crate::overlay::bubbles::BubbleReply>,
 ) {
     if replies.is_empty() {
         return;

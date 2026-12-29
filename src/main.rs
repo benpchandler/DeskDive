@@ -1493,7 +1493,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 ..
             } => {
                 if let Some(path) = teleprompter {
-                    let mut tp = deskdive::overlay::phase2::TeleprompterState::new();
+                    let mut tp = deskdive::overlay::surfaces::TeleprompterState::new();
                     if let Err(err) = tp.load_file(&path) {
                         eprintln!("Could not load teleprompter file {}: {err}", path.display());
                     } else {

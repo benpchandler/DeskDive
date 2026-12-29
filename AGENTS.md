@@ -16,3 +16,7 @@ This repository is Ben Chandler's personal fork (`origin`: `benpchandler/DeskDiv
 3. **Keep daily-driver fork work on worktree branches off the fork integration stack.**
    - Do not open upstream PRs from combined fork branches (`feat/macos-control-hud-combined`, worktree branches, etc.).
    - Never include this `AGENTS.md` file in a Track-1 upstream PR.
+
+4. **Maintain strict naming & fork hygiene (enforced by `tests/repo_hygiene_suite.rs`).**
+   - Always name modules, files, and symbols after their permanent domain responsibility (e.g., `overlay/bubbles.rs`, `overlay/surfaces.rs`) — never after implementation milestones (`phase1`, `phase2`, `step3`, `wip`, `tmp`, `scratch`) or local design mockup filenames.
+   - Keep `cargo check --all-targets` and `cargo test --test repo_hygiene_suite` warning- and violation-free, and preserve upstream's `<= 21 MiB` single-binary footprint (`CONTRIBUTING.md`).

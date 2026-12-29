@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod bubbles;
 pub mod companion;
 mod fake;
 pub mod hud_control;
@@ -16,8 +17,8 @@ mod layout;
 mod macos;
 mod native;
 pub mod panel;
-pub mod phase2;
 mod render;
+pub mod surfaces;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
@@ -225,18 +226,18 @@ pub struct HudContext {
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
     pub presentation: HudPresentation,
-    /// Live human-readable action readout shown in State 02 / State 05 (e.g. Clicking "Project settings"…).
+    /// Live human-readable action readout shown in the active HUD pill and drawer.
     pub action_readout: Option<std::sync::Arc<str>>,
-    /// Most recently completed action shown on line 1 of the State 05 drawer log.
+    /// Most recently completed action shown on line 1 of the expanded drawer log.
     pub last_completed_action: Option<std::sync::Arc<str>>,
-    /// Snapshot of queued follow-up tasks rendered in State 05 (QUEUE · N).
+    /// Snapshot of queued follow-up tasks rendered in the expanded drawer (`QUEUE · N`).
     pub queued_tasks: Vec<hud_control::QueuedTask>,
-    /// Whether State 05 (Expanded Drawer + Task Queue) is currently expanded.
+    /// Whether the Expanded Drawer + Task Queue is currently expanded.
     pub drawer_expanded: bool,
     /// Active Pause & Annotate capture session (warm-amber border, drag rect, You · Note bubble).
-    pub pause_annotate: phase2::PauseAnnotateSession,
+    pub pause_annotate: surfaces::PauseAnnotateSession,
     /// Currently visible Synchronized Agent On-Screen Note.
-    pub agent_note: Option<phase2::AgentNote>,
+    pub agent_note: Option<surfaces::AgentNote>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -997,25 +998,25 @@ pub enum OverlayEvent {
     ResumeClicked,
     /// Immediately pauses automation (and cancels any pending confirm gate), handing control to user.
     TakeControlClicked,
-    /// Phase 2 hook: pauses automation and enters Pause & Annotate mode.
+    /// Pauses automation and enters Pause & Annotate mode.
     PauseAndAnnotateClicked,
-    /// Toggles State 02 (Active pill) <-> State 05 (Expanded Drawer + Task Queue).
+    /// Toggles between the compact active pill and the Expanded Drawer + Task Queue.
     ToggleDrawerClicked,
-    /// Phase 2 hook: toggles voice input or surfaces Phase 2 voice readiness notice.
+    /// Toggles voice input or surfaces a voice-unavailable notice.
     VoiceToggleClicked,
-    /// Enqueues a follow-up task into the FIFO TaskQueue from the State 05 drawer.
+    /// Enqueues a follow-up task into the FIFO TaskQueue from the expanded drawer.
     QueueTaskSubmitted(String),
-    /// Removes a queued task by ID from the FIFO TaskQueue in the State 05 drawer.
+    /// Removes a queued task by ID from the FIFO TaskQueue in the expanded drawer.
     QueueTaskRemoved(u64),
-    /// Phase 2: user clicked "Send & Resume" in Pause & Annotate with { rect, note }.
-    AnnotationSubmitted(phase2::AnnotationPayload),
-    /// Phase 2: user pressed Cancel / Esc in Pause & Annotate (keeps session paused).
+    /// User clicked "Send & Resume" in Pause & Annotate with `{ rect, note }`.
+    AnnotationSubmitted(surfaces::AnnotationPayload),
+    /// User pressed Cancel / Esc in Pause & Annotate (keeps session paused).
     AnnotationCancelled,
-    /// Phase 2: toggle floating Teleprompter NSPanel visibility.
+    /// Toggle floating Teleprompter NSPanel visibility.
     TeleprompterToggle,
-    /// Phase 2: load a local script/notes file into the floating Teleprompter NSPanel.
+    /// Load a local script/notes file into the floating Teleprompter NSPanel.
     TeleprompterLoadFile(std::path::PathBuf),
-    /// Phase 2: load inline text into the floating Teleprompter NSPanel.
+    /// Load inline text into the floating Teleprompter NSPanel.
     TeleprompterLoadText {
         title: String,
         content: String,
@@ -1023,7 +1024,7 @@ pub enum OverlayEvent {
 }
 
 /// Safe Rust bridge to the native macOS floating Teleprompter NSPanel (excluded from ScreenCaptureKit).
-pub fn sync_teleprompter_panel(state: &phase2::TeleprompterState) {
+pub fn sync_teleprompter_panel(state: &surfaces::TeleprompterState) {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -1196,7 +1197,7 @@ pub fn resolve_parent_gui_app() -> Option<(u32, String)> {
 
 /// Sync the live native floating stack of dismissible message bubbles on macOS
 /// (capture-excluded, non-activating NSPanel).
-pub fn sync_live_bubbles(bubbles: &[phase2::MessageBubble]) {
+pub fn sync_live_bubbles(bubbles: &[bubbles::MessageBubble]) {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;

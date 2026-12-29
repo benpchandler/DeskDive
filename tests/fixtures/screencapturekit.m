@@ -273,6 +273,7 @@ static bool fixture_window_retired(uint64_t generation, uint32_t id) {
 #define DDCaptureBatch DDFixtureCaptureBatch
 #define dd_has_screenshots dd_fixture_has_screenshots
 #define dd_screenshots dd_fixture_screenshots
+#define dd_match_exclusions dd_fixture_match_exclusions
 #define dd_hud_window_retired fixture_window_retired
 #define dd_hud_filter_current fixture_hud_filter_current
 #define dispatch_time fixture_time

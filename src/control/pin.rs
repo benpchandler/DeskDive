@@ -1,4 +1,4 @@
-//! Deterministic launch-time PID-pinned approval gate (Phase A).
+//! Deterministic launch-time PID-pinned approval gate.
 //!
 //! Once constructed from CLI flags at process startup and installed into
 //! ACTIVE_PIN, the pin set is strictly immutable for the lifetime of the
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desktop::Rect;
 
-/// System UI, XPC file dialogs (Phase A fail-closed), and security/auth
+/// System UI, XPC file dialogs (fail-closed), and security/auth
 /// prompts that are always refused under a pin.
 pub const ALWAYS_REFUSED_BUNDLES: &[&str] = &[
     // macOS system UI
@@ -24,7 +24,7 @@ pub const ALWAYS_REFUSED_BUNDLES: &[&str] = &[
     "com.apple.Spotlight",
     "com.apple.systemuiserver",
     "com.apple.loginwindow",
-    // Phase A: Open/Save XPC panel service (fail closed)
+    // Open/Save XPC panel service (fail closed)
     "com.apple.appkit.xpc.openAndSavePanelService",
     // TCC, keychain, and authentication dialogs
     "com.apple.UserNotificationCenter",

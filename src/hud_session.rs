@@ -6,7 +6,7 @@
 //! Unix domain socket (`~/.config/deskdive/run/hud-session.sock`).
 
 use crate::desktop::Rect;
-use crate::overlay::{hud_control, phase2};
+use crate::overlay::{bubbles, hud_control, surfaces};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -140,10 +140,10 @@ pub enum HudSessionRequest {
         action: Option<String>,
     },
     SetAgentNote {
-        note: Option<phase2::AgentNote>,
+        note: Option<surfaces::AgentNote>,
     },
     SetWindowAttention {
-        attention: Option<phase2::WindowAttention>,
+        attention: Option<surfaces::WindowAttention>,
     },
     SetModel {
         model: Option<String>,
@@ -153,13 +153,13 @@ pub enum HudSessionRequest {
         title: Option<String>,
         body: String,
         #[serde(default)]
-        tone: phase2::BubbleTone,
+        tone: bubbles::BubbleTone,
         #[serde(default)]
         owner_id: Option<String>,
         #[serde(default)]
         agent_label: Option<String>,
         #[serde(default)]
-        status: phase2::BubbleAgentStatus,
+        status: bubbles::BubbleAgentStatus,
         #[serde(default)]
         parent_app_pid: Option<u32>,
         #[serde(default)]
@@ -189,7 +189,7 @@ pub enum HudSessionRequest {
     },
     SetOwnerStatus {
         owner_id: String,
-        status: phase2::BubbleAgentStatus,
+        status: bubbles::BubbleAgentStatus,
     },
     SetPaused {
         paused: bool,
@@ -226,16 +226,16 @@ pub enum HudSessionResponse {
         reason: String,
     },
     Bubbles {
-        bubbles: Vec<phase2::MessageBubble>,
+        bubbles: Vec<bubbles::MessageBubble>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pushed_id: Option<String>,
     },
     BubbleReply {
-        reply: Option<phase2::BubbleReply>,
+        reply: Option<bubbles::BubbleReply>,
         timed_out: bool,
     },
     BubbleReplies {
-        replies: Vec<phase2::BubbleReply>,
+        replies: Vec<bubbles::BubbleReply>,
     },
     Revoked,
     Error {
@@ -261,10 +261,10 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 pub trait HudSessionHost: Send + Sync + 'static {
     fn show_status(&self, active: bool, text: String, progress: Option<(u16, u16)>);
     fn set_paused(&self, paused: bool, text: String, progress: Option<(u16, u16)>);
-    fn set_agent_note(&self, note: Option<phase2::AgentNote>);
-    fn set_window_attention(&self, attention: Option<phase2::WindowAttention>);
+    fn set_agent_note(&self, note: Option<surfaces::AgentNote>);
+    fn set_window_attention(&self, attention: Option<surfaces::WindowAttention>);
     fn set_active_model(&self, model: Option<String>);
-    fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]);
+    fn sync_bubbles(&self, bubbles: &[bubbles::MessageBubble]);
     fn bind_bubble_dismiss(&self, _cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {}
     fn bind_bubble_reply(&self, _cb: std::sync::Arc<dyn Fn(String, String) + Send + Sync>) {}
     fn emit_cue(&self, cue: HudSessionCue);
@@ -291,11 +291,11 @@ impl HudSessionHost for NativeHudSessionHost {
         crate::overlay::set_live_hud_paused(paused, Some(text), progress);
     }
 
-    fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
+    fn set_agent_note(&self, note: Option<surfaces::AgentNote>) {
         crate::overlay::publish_live_agent_note(note);
     }
 
-    fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
+    fn set_window_attention(&self, attention: Option<surfaces::WindowAttention>) {
         crate::overlay::publish_live_window_attention(attention);
     }
 
@@ -303,7 +303,7 @@ impl HudSessionHost for NativeHudSessionHost {
         crate::overlay::set_live_hud_model(model);
     }
 
-    fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
+    fn sync_bubbles(&self, bubbles: &[bubbles::MessageBubble]) {
         crate::overlay::sync_live_bubbles(bubbles);
     }
 
@@ -383,7 +383,7 @@ struct SessionState {
     progress: Option<TaskProgress>,
     step_override: Option<String>,
     active_model: Option<String>,
-    bubbles: phase2::MessageBubbleStore,
+    bubbles: bubbles::MessageBubbleStore,
 }
 
 impl SessionState {
@@ -401,7 +401,7 @@ impl SessionState {
             progress: None,
             step_override: None,
             active_model: None,
-            bubbles: phase2::MessageBubbleStore::new(),
+            bubbles: bubbles::MessageBubbleStore::new(),
         }
     }
 
@@ -536,7 +536,7 @@ mod unix_impl {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Mutex, oneshot, watch};
 
-    type ReplyWaiterMap = Arc<StdMutex<HashMap<String, Vec<oneshot::Sender<phase2::BubbleReply>>>>>;
+    type ReplyWaiterMap = Arc<StdMutex<HashMap<String, Vec<oneshot::Sender<bubbles::BubbleReply>>>>>;
 
     async fn send_async(
         path: &Path,
@@ -570,7 +570,7 @@ mod unix_impl {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hud-session request timed out"))?
     }
 
-    fn spawn_reply_hook(hook: String, reply: phase2::BubbleReply) {
+    fn spawn_reply_hook(hook: String, reply: bubbles::BubbleReply) {
         tokio::spawn(async move {
             let trimmed = hook.trim().to_owned();
             if trimmed.is_empty() {
@@ -609,12 +609,12 @@ mod unix_impl {
         host: &Arc<dyn HudSessionHost>,
         bubble_id: String,
         text: String,
-    ) -> Option<phase2::BubbleReply> {
+    ) -> Option<bubbles::BubbleReply> {
         let target = bubble_id.trim().to_owned();
         if target.is_empty() || text.trim().is_empty() {
             return None;
         }
-        let live_senders: Vec<oneshot::Sender<phase2::BubbleReply>> = {
+        let live_senders: Vec<oneshot::Sender<bubbles::BubbleReply>> = {
             let mut map = waiters.lock().unwrap();
             map.remove(&target)
                 .unwrap_or_default()
@@ -630,7 +630,7 @@ mod unix_impl {
             };
             if has_waiter {
                 s.bubbles
-                    .set_bubble_status(&target, None, phase2::BubbleAgentStatus::Active);
+                    .set_bubble_status(&target, None, bubbles::BubbleAgentStatus::Active);
             }
             (reply, hook, s.bubbles.list())
         };
@@ -989,7 +989,7 @@ mod unix_impl {
                             } => {
                                 let (pushed_id, bubbles) = {
                                     let mut s = state.lock().await;
-                                    let pushed = s.bubbles.push_owned(phase2::BubblePushSpec {
+                                    let pushed = s.bubbles.push_owned(bubbles::BubblePushSpec {
                                         id,
                                         title,
                                         body,
@@ -1105,7 +1105,7 @@ mod unix_impl {
                                             let changed = s.bubbles.set_bubble_status(
                                                 &target,
                                                 Some(&owner_id),
-                                                phase2::BubbleAgentStatus::Active,
+                                                bubbles::BubbleAgentStatus::Active,
                                             );
                                             let sync = changed.then(|| s.bubbles.list());
                                             Ok((Some(reply), None, sync))
@@ -1120,7 +1120,7 @@ mod unix_impl {
                                             s.bubbles.set_bubble_status(
                                                 &target,
                                                 Some(&owner_id),
-                                                phase2::BubbleAgentStatus::Waiting,
+                                                bubbles::BubbleAgentStatus::Waiting,
                                             );
                                             Ok((None, Some(rx), Some(s.bubbles.list())))
                                         }
@@ -1174,7 +1174,7 @@ mod unix_impl {
                                                 s.bubbles.set_bubble_status(
                                                     &target,
                                                     Some(&owner_id),
-                                                    phase2::BubbleAgentStatus::Active,
+                                                    bubbles::BubbleAgentStatus::Active,
                                                 );
                                                 s.bubbles.list()
                                             };
@@ -1308,7 +1308,7 @@ mod unix_impl {
 
     pub fn set_agent_note_at(
         path: &Path,
-        note: Option<phase2::AgentNote>,
+        note: Option<surfaces::AgentNote>,
     ) -> io::Result<HudSessionStatus> {
         match send_sync(
             path,
@@ -1327,7 +1327,7 @@ mod unix_impl {
 
     pub fn set_window_attention_at(
         path: &Path,
-        attention: Option<phase2::WindowAttention>,
+        attention: Option<surfaces::WindowAttention>,
     ) -> io::Result<HudSessionStatus> {
         match send_sync(
             path,
@@ -1362,8 +1362,8 @@ mod unix_impl {
 
     pub fn push_bubble_spec_at(
         path: &Path,
-        spec: phase2::BubblePushSpec,
-    ) -> io::Result<(Option<String>, Vec<phase2::MessageBubble>)> {
+        spec: bubbles::BubblePushSpec,
+    ) -> io::Result<(Option<String>, Vec<bubbles::MessageBubble>)> {
         match send_sync(
             path,
             &HudSessionRequest::PushBubble {
@@ -1396,11 +1396,11 @@ mod unix_impl {
         id: Option<String>,
         title: Option<String>,
         body: String,
-        tone: phase2::BubbleTone,
-    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        tone: bubbles::BubbleTone,
+    ) -> io::Result<Vec<bubbles::MessageBubble>> {
         push_bubble_spec_at(
             path,
-            phase2::BubblePushSpec {
+            bubbles::BubblePushSpec {
                 id,
                 title,
                 body,
@@ -1415,7 +1415,7 @@ mod unix_impl {
         path: &Path,
         id: Option<String>,
         owner_id: Option<String>,
-    ) -> io::Result<Vec<phase2::MessageBubble>> {
+    ) -> io::Result<Vec<bubbles::MessageBubble>> {
         match send_sync(
             path,
             &HudSessionRequest::DismissBubble { id, owner_id },
@@ -1435,11 +1435,11 @@ mod unix_impl {
     pub fn dismiss_bubble_at(
         path: &Path,
         id: Option<String>,
-    ) -> io::Result<Vec<phase2::MessageBubble>> {
+    ) -> io::Result<Vec<bubbles::MessageBubble>> {
         dismiss_bubble_owned_at(path, id, None)
     }
 
-    pub fn list_bubbles_at(path: &Path) -> io::Result<Vec<phase2::MessageBubble>> {
+    pub fn list_bubbles_at(path: &Path) -> io::Result<Vec<bubbles::MessageBubble>> {
         match send_sync(
             path,
             &HudSessionRequest::ListBubbles,
@@ -1456,7 +1456,7 @@ mod unix_impl {
         path: &Path,
         bubble_id: String,
         text: String,
-    ) -> io::Result<phase2::BubbleReply> {
+    ) -> io::Result<bubbles::BubbleReply> {
         match send_sync(
             path,
             &HudSessionRequest::SubmitBubbleReply { bubble_id, text },
@@ -1482,7 +1482,7 @@ mod unix_impl {
         owner_id: String,
         bubble_id: String,
         timeout: Duration,
-    ) -> io::Result<(Option<phase2::BubbleReply>, bool)> {
+    ) -> io::Result<(Option<bubbles::BubbleReply>, bool)> {
         let timeout_ms = timeout.as_millis().clamp(10, 600_000) as u64;
         let ipc_timeout = Duration::from_millis(timeout_ms + 2_000);
         match send_async(
@@ -1511,7 +1511,7 @@ mod unix_impl {
         path: &Path,
         owner_id: String,
         bubble_id: Option<String>,
-    ) -> io::Result<Vec<phase2::BubbleReply>> {
+    ) -> io::Result<Vec<bubbles::BubbleReply>> {
         match send_sync(
             path,
             &HudSessionRequest::TakeBubbleReplies {
@@ -1530,8 +1530,8 @@ mod unix_impl {
     pub fn set_owner_status_at(
         path: &Path,
         owner_id: String,
-        status: phase2::BubbleAgentStatus,
-    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        status: bubbles::BubbleAgentStatus,
+    ) -> io::Result<Vec<bubbles::MessageBubble>> {
         match send_sync(
             path,
             &HudSessionRequest::SetOwnerStatus { owner_id, status },
@@ -1815,7 +1815,7 @@ mod unix_impl {
         set_activity_at(&path, active, action).ok()
     }
 
-    pub fn notify_agent_note_default(note: Option<phase2::AgentNote>) -> bool {
+    pub fn notify_agent_note_default(note: Option<surfaces::AgentNote>) -> bool {
         if !is_socket_available() {
             return false;
         }
@@ -1825,7 +1825,7 @@ mod unix_impl {
             .is_some()
     }
 
-    pub fn notify_window_attention_default(attention: Option<phase2::WindowAttention>) -> bool {
+    pub fn notify_window_attention_default(attention: Option<surfaces::WindowAttention>) -> bool {
         if !is_socket_available() {
             return false;
         }
@@ -1846,8 +1846,8 @@ mod unix_impl {
     }
 
     pub fn push_bubble_spec_default(
-        spec: phase2::BubblePushSpec,
-    ) -> Option<(Option<String>, Vec<phase2::MessageBubble>)> {
+        spec: bubbles::BubblePushSpec,
+    ) -> Option<(Option<String>, Vec<bubbles::MessageBubble>)> {
         if !is_socket_available() {
             return None;
         }
@@ -1859,9 +1859,9 @@ mod unix_impl {
         id: Option<String>,
         title: Option<String>,
         body: String,
-        tone: phase2::BubbleTone,
-    ) -> Option<Vec<phase2::MessageBubble>> {
-        push_bubble_spec_default(phase2::BubblePushSpec {
+        tone: bubbles::BubbleTone,
+    ) -> Option<Vec<bubbles::MessageBubble>> {
+        push_bubble_spec_default(bubbles::BubblePushSpec {
             id,
             title,
             body,
@@ -1874,7 +1874,7 @@ mod unix_impl {
     pub fn dismiss_bubble_owned_default(
         id: Option<String>,
         owner_id: Option<String>,
-    ) -> Option<Result<Vec<phase2::MessageBubble>, String>> {
+    ) -> Option<Result<Vec<bubbles::MessageBubble>, String>> {
         if !is_socket_available() {
             return None;
         }
@@ -1886,11 +1886,11 @@ mod unix_impl {
         }
     }
 
-    pub fn dismiss_bubble_default(id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
+    pub fn dismiss_bubble_default(id: Option<String>) -> Option<Vec<bubbles::MessageBubble>> {
         dismiss_bubble_owned_default(id, None).and_then(Result::ok)
     }
 
-    pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
+    pub fn list_bubbles_default() -> Option<Vec<bubbles::MessageBubble>> {
         if !is_socket_available() {
             return None;
         }
@@ -1902,7 +1902,7 @@ mod unix_impl {
         owner_id: String,
         bubble_id: String,
         timeout: Duration,
-    ) -> Option<Result<(Option<phase2::BubbleReply>, bool), String>> {
+    ) -> Option<Result<(Option<bubbles::BubbleReply>, bool), String>> {
         if !is_socket_available() {
             return None;
         }
@@ -1917,7 +1917,7 @@ mod unix_impl {
     pub fn take_bubble_replies_default(
         owner_id: String,
         bubble_id: Option<String>,
-    ) -> Option<Vec<phase2::BubbleReply>> {
+    ) -> Option<Vec<bubbles::BubbleReply>> {
         if !is_socket_available() {
             return None;
         }
@@ -1927,7 +1927,7 @@ mod unix_impl {
 
     pub fn set_owner_status_default(
         owner_id: String,
-        status: phase2::BubbleAgentStatus,
+        status: bubbles::BubbleAgentStatus,
     ) -> bool {
         if !is_socket_available() {
             return false;
@@ -2047,56 +2047,56 @@ mod fallback_impl {
     ) -> Option<HudSessionStatus> {
         None
     }
-    pub fn notify_agent_note_default(_note: Option<phase2::AgentNote>) -> bool {
+    pub fn notify_agent_note_default(_note: Option<surfaces::AgentNote>) -> bool {
         false
     }
-    pub fn notify_window_attention_default(_attention: Option<phase2::WindowAttention>) -> bool {
+    pub fn notify_window_attention_default(_attention: Option<surfaces::WindowAttention>) -> bool {
         false
     }
     pub fn notify_model_default(_model: Option<String>) -> bool {
         false
     }
     pub fn push_bubble_spec_default(
-        _spec: phase2::BubblePushSpec,
-    ) -> Option<(Option<String>, Vec<phase2::MessageBubble>)> {
+        _spec: bubbles::BubblePushSpec,
+    ) -> Option<(Option<String>, Vec<bubbles::MessageBubble>)> {
         None
     }
     pub fn push_bubble_default(
         _id: Option<String>,
         _title: Option<String>,
         _body: String,
-        _tone: phase2::BubbleTone,
-    ) -> Option<Vec<phase2::MessageBubble>> {
+        _tone: bubbles::BubbleTone,
+    ) -> Option<Vec<bubbles::MessageBubble>> {
         None
     }
     pub fn dismiss_bubble_owned_default(
         _id: Option<String>,
         _owner_id: Option<String>,
-    ) -> Option<Result<Vec<phase2::MessageBubble>, String>> {
+    ) -> Option<Result<Vec<bubbles::MessageBubble>, String>> {
         None
     }
-    pub fn dismiss_bubble_default(_id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
+    pub fn dismiss_bubble_default(_id: Option<String>) -> Option<Vec<bubbles::MessageBubble>> {
         None
     }
-    pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
+    pub fn list_bubbles_default() -> Option<Vec<bubbles::MessageBubble>> {
         None
     }
     pub async fn wait_bubble_reply_default(
         _owner_id: String,
         _bubble_id: String,
         _timeout: Duration,
-    ) -> Option<Result<(Option<phase2::BubbleReply>, bool), String>> {
+    ) -> Option<Result<(Option<bubbles::BubbleReply>, bool), String>> {
         None
     }
     pub fn take_bubble_replies_default(
         _owner_id: String,
         _bubble_id: Option<String>,
-    ) -> Option<Vec<phase2::BubbleReply>> {
+    ) -> Option<Vec<bubbles::BubbleReply>> {
         None
     }
     pub fn set_owner_status_default(
         _owner_id: String,
-        _status: phase2::BubbleAgentStatus,
+        _status: bubbles::BubbleAgentStatus,
     ) -> bool {
         false
     }
@@ -2136,10 +2136,10 @@ mod tests {
     struct FakeHudHost {
         statuses: StdMutex<Vec<String>>,
         progress_updates: StdMutex<Vec<(bool, String, Option<(u16, u16)>)>>,
-        notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
-        attentions: StdMutex<Vec<Option<phase2::WindowAttention>>>,
+        notes: StdMutex<Vec<Option<surfaces::AgentNote>>>,
+        attentions: StdMutex<Vec<Option<surfaces::WindowAttention>>>,
         models: StdMutex<Vec<Option<String>>>,
-        bubble_snapshots: StdMutex<Vec<Vec<phase2::MessageBubble>>>,
+        bubble_snapshots: StdMutex<Vec<Vec<bubbles::MessageBubble>>>,
         reply_cb: StdMutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
         cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
@@ -2182,16 +2182,16 @@ mod tests {
                 .unwrap()
                 .push((false, text, progress));
         }
-        fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
+        fn set_agent_note(&self, note: Option<surfaces::AgentNote>) {
             self.notes.lock().unwrap().push(note);
         }
-        fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
+        fn set_window_attention(&self, attention: Option<surfaces::WindowAttention>) {
             self.attentions.lock().unwrap().push(attention);
         }
         fn set_active_model(&self, model: Option<String>) {
             self.models.lock().unwrap().push(model);
         }
-        fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
+        fn sync_bubbles(&self, bubbles: &[bubbles::MessageBubble]) {
             self.bubble_snapshots.lock().unwrap().push(bubbles.to_vec());
         }
         fn bind_bubble_reply(&self, cb: Arc<dyn Fn(String, String) + Send + Sync>) {
@@ -2442,7 +2442,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
 
-        let attention = phase2::WindowAttention {
+        let attention = surfaces::WindowAttention {
             bounds: Rect {
                 x: 200,
                 y: 120,
@@ -2464,7 +2464,7 @@ mod tests {
             Some("mail-1".into()),
             Some("Mail".into()),
             "Please confirm the sign-in dialog.".into(),
-            phase2::BubbleTone::Attention,
+            bubbles::BubbleTone::Attention,
         )
         .expect("push bubble 1");
         assert_eq!(b1.len(), 1);
@@ -2475,7 +2475,7 @@ mod tests {
             None,
             Some("Tuile".into()),
             "Checked TLE-4586: Hand off is in composer.".into(),
-            phase2::BubbleTone::Info,
+            bubbles::BubbleTone::Info,
         )
         .expect("push bubble 2");
         assert_eq!(b2.len(), 2);
@@ -2536,11 +2536,11 @@ mod tests {
             tokio::task::spawn_blocking(move || {
                 push_bubble_spec_at(
                     &s1,
-                    phase2::BubblePushSpec {
+                    bubbles::BubblePushSpec {
                         id: Some("shared".into()),
                         title: Some("Tuile".into()),
                         body: "Approve merge?".into(),
-                        tone: phase2::BubbleTone::Attention,
+                        tone: bubbles::BubbleTone::Attention,
                         owner_id: Some("agent-a".into()),
                         agent_label: Some("Gemini Neon High · Antigravity".into()),
                         ..Default::default()
@@ -2550,11 +2550,11 @@ mod tests {
             tokio::task::spawn_blocking(move || {
                 push_bubble_spec_at(
                     &s2,
-                    phase2::BubblePushSpec {
+                    bubbles::BubblePushSpec {
                         id: Some("shared".into()),
                         title: Some("Mail".into()),
                         body: "Send draft?".into(),
-                        tone: phase2::BubbleTone::Info,
+                        tone: bubbles::BubbleTone::Info,
                         owner_id: Some("agent-b".into()),
                         agent_label: Some("GPT-5.4 · Codex".into()),
                         ..Default::default()
@@ -2564,11 +2564,11 @@ mod tests {
             tokio::task::spawn_blocking(move || {
                 push_bubble_spec_at(
                     &s3,
-                    phase2::BubblePushSpec {
+                    bubbles::BubblePushSpec {
                         id: None,
                         title: Some("Safari".into()),
                         body: "Sign in needed".into(),
-                        tone: phase2::BubbleTone::Urgent,
+                        tone: bubbles::BubbleTone::Urgent,
                         owner_id: Some("agent-c".into()),
                         agent_label: Some("Claude Opus · Claude Code".into()),
                         ..Default::default()
@@ -2620,7 +2620,7 @@ mod tests {
             let cur = list_bubbles_at(&sock).unwrap();
             if cur
                 .iter()
-                .any(|b| b.id == id_a && b.status == phase2::BubbleAgentStatus::Waiting)
+                .any(|b| b.id == id_a && b.status == bubbles::BubbleAgentStatus::Waiting)
             {
                 break;
             }
@@ -2653,7 +2653,7 @@ mod tests {
         let hook_cmd = format!("cat > {}", hook_out.display());
         let (hook_bid, _) = push_bubble_spec_at(
             &sock,
-            phase2::BubblePushSpec {
+            bubbles::BubblePushSpec {
                 id: Some("idle-hook".into()),
                 title: Some("Idle Agent".into()),
                 body: "Finished task".into(),
@@ -2666,11 +2666,11 @@ mod tests {
         .unwrap();
         let hook_bid = hook_bid.unwrap();
         let after_idle =
-            set_owner_status_at(&sock, "agent-d".into(), phase2::BubbleAgentStatus::Idle).unwrap();
+            set_owner_status_at(&sock, "agent-d".into(), bubbles::BubbleAgentStatus::Idle).unwrap();
         assert!(
             after_idle
                 .iter()
-                .any(|b| b.id == hook_bid && b.status == phase2::BubbleAgentStatus::Idle)
+                .any(|b| b.id == hook_bid && b.status == bubbles::BubbleAgentStatus::Idle)
         );
         let idle_reply =
             submit_bubble_reply_at(&sock, hook_bid.clone(), "wake up please".into()).unwrap();
@@ -2686,7 +2686,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let parsed_hook: phase2::BubbleReply =
+        let parsed_hook: bubbles::BubbleReply =
             serde_json::from_str(&hook_json).expect("reply hook wrote BubbleReply JSON");
         assert_eq!(parsed_hook.bubble_id, hook_bid);
         assert_eq!(parsed_hook.owner_id.as_deref(), Some("agent-d"));

@@ -212,13 +212,13 @@ pub struct PillLayout {
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
-    /// State 02 / 04 / 05: immediately pauses automation and hands control to user.
+    /// Immediately pauses automation and hands control to the user.
     pub take_control: Option<Rect>,
-    /// State 02 / 05: Phase 2 hook for Pause & Annotate.
+    /// Pause & Annotate trigger button.
     pub pause_annotate: Option<Rect>,
-    /// State 02 / 05: toggles the Expanded Drawer + Task Queue.
+    /// Toggles the Expanded Drawer + Task Queue.
     pub drawer_toggle: Option<Rect>,
-    /// State 01 / 05: monochrome mic toggle (Phase 2 voice hook).
+    /// Monochrome mic toggle button.
     pub mic_toggle: Option<Rect>,
     pub(super) card: Option<CardLayout>,
     pub(super) permission: Option<(u64, AgentPermissionRequest)>,

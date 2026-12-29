@@ -1750,7 +1750,7 @@ impl Renderer {
     pub(crate) fn render_window_attention(
         &mut self,
         pixels: &mut Pixmap,
-        attention: &phase2::WindowAttention,
+        attention: &surfaces::WindowAttention,
         workspace: Rect,
         scale: f32,
     ) {
@@ -1814,12 +1814,12 @@ impl Renderer {
         );
     }
 
-    /// Render the Phase 2 Pause & Annotate overlay (warm-amber screen-edge border,
+    /// Render the Pause & Annotate overlay (warm-amber screen-edge border,
     /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
     pub(crate) fn render_pause_annotate(
         &mut self,
         pixels: &mut Pixmap,
-        session: &phase2::PauseAnnotateSession,
+        session: &surfaces::PauseAnnotateSession,
         workspace: Rect,
         scale: f32,
     ) {
@@ -1870,11 +1870,11 @@ impl Renderer {
                     stroke(pixels, &handle, ANNOTATE_AMBER, 1.5 * scale);
                 }
             }
-            if let phase2::PauseAnnotateSession::Composing { note, .. } = session {
+            if let surfaces::PauseAnnotateSession::Composing { note, .. } = session {
                 let card_w = (320.0 * scale).round() as u32;
                 let card_h = (84.0 * scale).round() as u32;
                 let bubble =
-                    phase2::clamped_callout_rect(Some(local_sel), local_ws, card_w, card_h, scale);
+                    surfaces::clamped_callout_rect(Some(local_sel), local_ws, card_w, card_h, scale);
                 if let Some(card_path) = rounded(bubble, 12.0 * scale) {
                     fill(pixels, &card_path, NOTE_BG);
                     stroke(pixels, &card_path, alpha(ANNOTATE_AMBER, 0.45), 1.2 * scale);
@@ -1965,14 +1965,14 @@ impl Renderer {
         out
     }
 
-    /// Render a Phase 2 Synchronized Agent On-Screen Note card with optional
+    /// Render a Synchronized Agent On-Screen Note card with optional
     /// orthogonal emerald leader line and viewport clamping. The card is placed
     /// beside its anchor (right, else left, else below/above) so it never covers
     /// the anchor, its micro-tag, or annotation label pills in `avoid`.
     pub(crate) fn render_agent_note(
         &mut self,
         pixels: &mut Pixmap,
-        note: &phase2::AgentNote,
+        note: &surfaces::AgentNote,
         workspace: Rect,
         scale: f32,
         avoid: &[Rect],
@@ -2000,10 +2000,10 @@ impl Renderer {
         // Top pad 10 + header 18 + gap 4 + body + bottom pad 12.
         let card_h = ((44.0 * scale).round() as u32 + body_h).max((64.0 * scale).round() as u32);
         let (card, side) =
-            phase2::agent_note_rect(local_anchor, local_ws, card_w, card_h, scale, avoid);
+            surfaces::agent_note_rect(local_anchor, local_ws, card_w, card_h, scale, avoid);
 
         if let Some(anchor) = local_anchor {
-            let points = phase2::agent_note_leader(anchor, card, side);
+            let points = surfaces::agent_note_leader(anchor, card, side);
             for pair in points.windows(2) {
                 if let Some(seg) = line_path(pair[0], pair[1]) {
                     stroke(pixels, &seg, alpha(EMERALD, 0.7), 1.2 * scale);
@@ -2439,7 +2439,7 @@ mod tests {
             height: 600,
         };
         let mut pixels = raster(workspace).expect("workspace pixmap");
-        let attention = phase2::WindowAttention {
+        let attention = surfaces::WindowAttention {
             bounds: Rect {
                 x: 150,
                 y: 120,

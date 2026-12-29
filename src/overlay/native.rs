@@ -142,8 +142,8 @@ enum Command {
     ForceHide,
     #[allow(dead_code)]
     ForceRestore,
-    SetAgentNote(Option<phase2::AgentNote>),
-    SetWindowAttention(Option<phase2::WindowAttention>),
+    SetAgentNote(Option<surfaces::AgentNote>),
+    SetWindowAttention(Option<surfaces::WindowAttention>),
     SetActiveRoute(Option<String>),
     SetStatusOverride(Option<Arc<str>>),
     SetLiveStatus {
@@ -174,7 +174,7 @@ static LIVE_OVERLAY: std::sync::LazyLock<Mutex<Option<LiveHook>>> =
 
 /// Publish a live Synchronized Agent On-Screen Note directly to the running NativeOverlay,
 /// triggering an immediate canvas redraw (even if overlay_annotate has zero shapes).
-pub fn publish_live_agent_note(note: Option<phase2::AgentNote>) {
+pub fn publish_live_agent_note(note: Option<surfaces::AgentNote>) {
     if let Ok(guard) = LIVE_OVERLAY.lock()
         && let Some((weak_tx, wake)) = guard.as_ref()
         && let Some(tx) = weak_tx.upgrade()
@@ -187,7 +187,7 @@ pub fn publish_live_agent_note(note: Option<phase2::AgentNote>) {
 }
 
 /// Publish or clear a live window-level "Needs you in this app" attention outline.
-pub fn publish_live_window_attention(attention: Option<phase2::WindowAttention>) {
+pub fn publish_live_window_attention(attention: Option<surfaces::WindowAttention>) {
     if let Ok(guard) = LIVE_OVERLAY.lock()
         && let Some((weak_tx, wake)) = guard.as_ref()
         && let Some(tx) = weak_tx.upgrade()
@@ -752,13 +752,13 @@ struct Hud<S> {
     canvas: Option<Canvas>,
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
-    live_agent_note: Option<phase2::AgentNote>,
-    live_window_attention: Option<phase2::WindowAttention>,
+    live_agent_note: Option<surfaces::AgentNote>,
+    live_window_attention: Option<surfaces::WindowAttention>,
     live_status_override: Option<Arc<str>>,
     live_progress: Option<(u16, u16)>,
-    canvas_agent_note: Option<phase2::AgentNote>,
-    canvas_window_attention: Option<phase2::WindowAttention>,
-    canvas_pause_annotate: phase2::PauseAnnotateSession,
+    canvas_agent_note: Option<surfaces::AgentNote>,
+    canvas_window_attention: Option<surfaces::WindowAttention>,
+    canvas_pause_annotate: surfaces::PauseAnnotateSession,
     canvas_active_border: Option<bool>,
     replay_visible: bool,
     pill: Option<Pixmap>,
@@ -847,7 +847,7 @@ impl<S: Surfaces> Hud<S> {
             live_progress: None,
             canvas_agent_note: None,
             canvas_window_attention: None,
-            canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
+            canvas_pause_annotate: surfaces::PauseAnnotateSession::default(),
             canvas_active_border: None,
             replay_visible: false,
             pill: None,

@@ -150,9 +150,9 @@ pub(super) struct Owner {
     pub(super) drawer_expanded: bool,
     pub(super) action_readout: Option<Arc<str>>,
     pub(super) last_completed_action: Option<Arc<str>>,
-    pub(super) pause_annotate: crate::overlay::phase2::PauseAnnotateSession,
-    pub(super) agent_notes: crate::overlay::phase2::AgentNoteStore,
-    pub(super) teleprompter: crate::overlay::phase2::TeleprompterState,
+    pub(super) pause_annotate: crate::overlay::surfaces::PauseAnnotateSession,
+    pub(super) agent_notes: crate::overlay::surfaces::AgentNoteStore,
+    pub(super) teleprompter: crate::overlay::surfaces::TeleprompterState,
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
@@ -352,9 +352,9 @@ impl Owner {
             drawer_expanded: false,
             action_readout: None,
             last_completed_action: None,
-            pause_annotate: crate::overlay::phase2::PauseAnnotateSession::default(),
-            agent_notes: crate::overlay::phase2::AgentNoteStore::new(),
-            teleprompter: crate::overlay::phase2::TeleprompterState::new(),
+            pause_annotate: crate::overlay::surfaces::PauseAnnotateSession::default(),
+            agent_notes: crate::overlay::surfaces::AgentNoteStore::new(),
+            teleprompter: crate::overlay::surfaces::TeleprompterState::new(),
             has_partial: false,
             review_observation: None,
             instant_turn: false,
@@ -1047,9 +1047,9 @@ impl Owner {
                 let outcome = if self.speech.is_some() {
                     self.muted = !self.muted;
                     self.refresh_local_panel();
-                    crate::overlay::phase2::VoiceToggleOutcome::ActiveMuted(self.muted)
+                    crate::overlay::surfaces::VoiceToggleOutcome::ActiveMuted(self.muted)
                 } else {
-                    crate::overlay::phase2::VoiceToggleOutcome::ProviderUnavailable
+                    crate::overlay::surfaces::VoiceToggleOutcome::ProviderUnavailable
                 };
                 tracing::info!(target: "deskdive::control", ?outcome, "Voice toggle handled");
                 let _ = self.present().await;

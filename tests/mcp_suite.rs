@@ -3407,7 +3407,8 @@ async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_repl
         HudSessionCue, HudSessionHost, list_bubbles_at, ping_at, revoke_at, serve_on_socket,
         submit_bubble_reply_at,
     };
-    use deskdive::overlay::phase2::{AgentNote, BubbleAgentStatus, MessageBubble, WindowAttention};
+    use deskdive::overlay::bubbles::{BubbleAgentStatus, MessageBubble};
+    use deskdive::overlay::surfaces::{AgentNote, WindowAttention};
     use std::time::Duration;
 
     struct TestHudHost;
