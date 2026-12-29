@@ -421,7 +421,7 @@ impl Owner {
                     ..
                 } => *pressed && !*on_overlay,
                 InputKind::Scroll { delta } => *delta != 0,
-                InputKind::Motion { .. } => true,
+                InputKind::Motion { dx, dy } => dx.hypot(*dy) >= 2.0,
             }
         {
             self.last_physical_input_at = Some(Instant::now());
