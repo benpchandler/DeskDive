@@ -680,6 +680,14 @@ impl Owner {
             }
         }
         let now = Instant::now();
+        if self.config.auto_resume_on_user_idle.is_some()
+            && matches!(
+                request,
+                ExternalRequest::Observe { .. } | ExternalRequest::Act { .. }
+            )
+        {
+            self.takeover_until = Some(now + Duration::from_secs(10));
+        }
         let route = match self.remote.registry.prepare(request, now) {
             Ok(route) => route,
             Err(e) => {

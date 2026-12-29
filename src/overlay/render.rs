@@ -1272,7 +1272,7 @@ impl Renderer {
                         fill(&mut p, &path, MUTED);
                         StatusStopped
                     } else if layout.status_override.is_some() {
-                        fill(&mut p, &path, EMERALD);
+                        fill(&mut p, &path, MUTED);
                         StatusReady
                     } else {
                         stroke(&mut p, &path, INK, 1.8 * s);

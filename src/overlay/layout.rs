@@ -465,8 +465,13 @@ impl PillLayout {
                 l.status_override = Some(custom.to_owned());
             }
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
-            let reserved = if stopped {
+            let quiet_idle = custom_status.is_some() && *state == PillState::Ready;
+            let hide_stop = stopped || quiet_idle;
+            let secondary = !hide_stop
+                && custom_status.is_none()
+                && (can_edit || paused)
+                && 94 + longest + stop_w <= available;
+            let reserved = if hide_stop {
                 54
             } else if secondary {
                 94 + stop_w
@@ -492,7 +497,7 @@ impl PillLayout {
             };
             l.orb = control(5, 32);
             l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
-            if !stopped {
+            if !hide_stop {
                 let x = w - 6 - stop_w;
                 l.stop = Some(control(x, stop_w));
                 if editing {

@@ -378,6 +378,9 @@ impl Owner {
                     || self.command_origin.is_some()))
             || (matches!(self.status.state, Ready | Listening)
                 && (self.authority.current_owner().is_some() || self.browser_check.is_some()))
+            || (self.status.state == Ready
+                && self.config.auto_resume_on_user_idle.is_some()
+                && self.takeover_until.is_some_and(|until| at <= until))
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| at <= until))
     }

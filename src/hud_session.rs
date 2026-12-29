@@ -148,7 +148,7 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 /// Host abstraction so `hud-session` server logic can be thoroughly unit-tested
 /// without touching AppKit or ScreenCaptureKit.
 pub trait HudSessionHost: Send + Sync + 'static {
-    fn show_status(&self, text: String);
+    fn show_status(&self, active: bool, text: String);
     fn set_paused(&self, paused: bool, text: String);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
     fn emit_cue(&self, cue: HudSessionCue);
@@ -167,8 +167,8 @@ pub trait HudSessionHost: Send + Sync + 'static {
 pub struct NativeHudSessionHost;
 
 impl HudSessionHost for NativeHudSessionHost {
-    fn show_status(&self, text: String) {
-        crate::overlay::set_live_hud_status(Some(text));
+    fn show_status(&self, active: bool, text: String) {
+        crate::overlay::set_live_hud_activity(active, Some(text));
     }
 
     fn set_paused(&self, paused: bool, text: String) {
@@ -222,9 +222,14 @@ impl HudSessionHost for NativeHudSessionHost {
     }
 }
 
+/// Keep the pill in Emerald "Working…" briefly between consecutive tool calls
+/// while the agent is reading a screenshot and planning the next step.
+const ACTIVE_HOLD_WINDOW: Duration = Duration::from_secs(10);
+
 struct SessionState {
     armed: bool,
     active: bool,
+    active_hold_until: Option<Instant>,
     paused: bool,
     pause_reason: Option<String>,
     current_action: Option<String>,
@@ -237,12 +242,21 @@ impl SessionState {
         Self {
             armed: true,
             active: false,
+            active_hold_until: None,
             paused: false,
             pause_reason: None,
             current_action: None,
             last_action: None,
             last_action_at: None,
         }
+    }
+
+    fn is_working(&self) -> bool {
+        !self.paused
+            && (self.active
+                || self
+                    .active_hold_until
+                    .is_some_and(|until| Instant::now() < until))
     }
 
     fn status(&self, hud_window_ids: [u32; 3]) -> HudSessionStatus {
@@ -268,6 +282,8 @@ impl SessionState {
         let pin = crate::control::pin::active_summary();
         if self.active {
             hud_control::format_active_status_with_pin(self.current_action.as_deref(), pin.as_ref())
+        } else if self.is_working() {
+            hud_control::format_active_status_with_pin(None, pin.as_ref())
         } else {
             hud_control::format_idle_status_with_pin(
                 self.last_action.as_deref(),
@@ -413,10 +429,10 @@ mod unix_impl {
         let state = Arc::new(Mutex::new(SessionState::new()));
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
-        // Immediately show the persistent Armed / Idle HUD.
+        // Immediately show the quiet muted Ready HUD.
         {
             let text = state.lock().await.formatted_hud_text();
-            host.show_status(text);
+            host.show_status(false, text);
         }
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -438,9 +454,10 @@ mod unix_impl {
                 _ = ticker.tick() => {
                     let s = state.lock().await;
                     if s.armed && !s.active && !s.paused && s.last_action_at.is_some() {
+                        let working = s.is_working();
                         let text = s.formatted_hud_text();
                         drop(s);
-                        host.show_status(text);
+                        host.show_status(working, text);
                     }
                 }
                 accept = listener.accept() => {
@@ -460,11 +477,12 @@ mod unix_impl {
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetActivity { active, action } => {
-                                let (paused, text, status) = {
+                                let (paused, working, text, status) = {
                                     let mut s = state.lock().await;
                                     s.active = active;
                                     if active {
                                         s.current_action = action;
+                                        s.active_hold_until = None;
                                     } else {
                                         if !s.paused {
                                             let completed = action.or_else(|| s.current_action.take());
@@ -472,13 +490,20 @@ mod unix_impl {
                                                 s.last_action = Some(done);
                                             }
                                             s.last_action_at = Some(Instant::now());
+                                            s.active_hold_until =
+                                                Some(Instant::now() + ACTIVE_HOLD_WINDOW);
                                         }
                                         s.current_action = None;
                                     }
-                                    (s.paused, s.formatted_hud_text(), s.status(host.hud_window_ids()))
+                                    (
+                                        s.paused,
+                                        s.is_working(),
+                                        s.formatted_hud_text(),
+                                        s.status(host.hud_window_ids()),
+                                    )
                                 };
                                 if !paused {
-                                    host.show_status(text);
+                                    host.show_status(working, text);
                                 }
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
@@ -493,6 +518,7 @@ mod unix_impl {
                                     };
                                     if paused {
                                         s.active = false;
+                                        s.active_hold_until = None;
                                         s.current_action = None;
                                     }
                                     (s.formatted_hud_text(), s.status(host.hud_window_ids()))
@@ -951,7 +977,7 @@ mod tests {
     }
 
     impl HudSessionHost for FakeHudHost {
-        fn show_status(&self, text: String) {
+        fn show_status(&self, _active: bool, text: String) {
             self.statuses.lock().unwrap().push(text);
         }
         fn set_paused(&self, _paused: bool, text: String) {
@@ -1034,13 +1060,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1150)).await;
         {
             let statuses = host.statuses.lock().unwrap();
-            assert!(statuses.iter().any(|s| s == "Armed / Idle"));
-            assert!(statuses.iter().any(|s| s == "Working · click…"));
+            assert!(statuses.iter().any(|s| s == "Ready"));
+            assert!(statuses.iter().any(|s| s == "Working · Clicking…"));
             assert!(
-                statuses
-                    .iter()
-                    .any(|s| s.starts_with("Armed / Idle · Last: click · ")),
-                "expected idle last-action readout, got {statuses:?}"
+                statuses.iter().any(|s| s == "Working…"),
+                "expected active-hold readout between tool calls, got {statuses:?}"
             );
         }
 

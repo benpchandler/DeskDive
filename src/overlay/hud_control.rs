@@ -350,8 +350,54 @@ pub fn format_relative_age(elapsed: std::time::Duration) -> String {
     }
 }
 
-/// Format the persistent HUD idle readout between short tool calls, e.g.:
-/// "Armed / Idle · Last: click · 4s ago"
+fn past_tense_action(action: &str) -> String {
+    let trimmed = action.trim();
+    if let Some(rest) = trimmed.strip_prefix("key ") {
+        return format!("Pressed {rest}");
+    }
+    match trimmed {
+        "observe" => "Checked screen".into(),
+        "click" => "Clicked".into(),
+        "move" => "Moved mouse".into(),
+        "type" => "Typed".into(),
+        "scroll" => "Scrolled".into(),
+        "drag" => "Dragged".into(),
+        "focus" => "Focused window".into(),
+        "launch" => "Opened app".into(),
+        "open url" => "Opened URL".into(),
+        "paste" => "Pasted".into(),
+        "annotate" => "Annotated screen".into(),
+        "note" => "Updated note".into(),
+        "teleprompter" => "Updated teleprompter".into(),
+        other => format!("Ran {other}"),
+    }
+}
+
+fn present_participle_action(action: &str) -> String {
+    let trimmed = action.trim();
+    if let Some(rest) = trimmed.strip_prefix("key ") {
+        return format!("Pressing {rest}");
+    }
+    match trimmed {
+        "observe" => "Looking at screen".into(),
+        "click" => "Clicking".into(),
+        "move" => "Moving mouse".into(),
+        "type" => "Typing".into(),
+        "scroll" => "Scrolling".into(),
+        "drag" => "Dragging".into(),
+        "focus" => "Focusing window".into(),
+        "launch" => "Opening app".into(),
+        "open url" => "Opening URL".into(),
+        "paste" => "Pasting".into(),
+        "annotate" => "Annotating screen".into(),
+        "note" => "Posting note".into(),
+        "teleprompter" => "Updating teleprompter".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// Format the persistent HUD idle readout when no agent work is active, e.g.:
+/// "Ready · Clicked 4s ago"
 pub fn format_idle_status(
     last_action: Option<&str>,
     elapsed: Option<std::time::Duration>,
@@ -360,13 +406,13 @@ pub fn format_idle_status(
 }
 
 /// Format the persistent HUD idle readout with optional PID-pin summary, e.g.:
-/// "Armed / Idle · Pinned: 3 apps · Last: click · 4s ago"
+/// "Ready · Pinned: 3 apps · Clicked 4s ago"
 pub fn format_idle_status_with_pin(
     last_action: Option<&str>,
     elapsed: Option<std::time::Duration>,
     pin: Option<&crate::control::pin::PinSummary>,
 ) -> String {
-    let mut parts = vec!["Armed / Idle".to_owned()];
+    let mut parts = vec!["Ready".to_owned()];
     if let Some(summary) = pin {
         let total = summary.procs.len();
         let noun = if total == 1 { "app" } else { "apps" };
@@ -377,21 +423,23 @@ pub fn format_idle_status_with_pin(
         }
     }
     if let Some(action) = last_action.map(str::trim).filter(|s| !s.is_empty()) {
+        let past = past_tense_action(action);
         match elapsed {
-            Some(age) => parts.push(format!("Last: {action} · {}", format_relative_age(age))),
-            None => parts.push(format!("Last: {action}")),
+            Some(age) => parts.push(format!("{past} {}", format_relative_age(age))),
+            None => parts.push(past),
         }
     }
     parts.join(" · ")
 }
 
-/// Format the persistent HUD active readout with optional PID-pin summary.
+/// Format the persistent HUD active readout with optional PID-pin summary, e.g.:
+/// "Working · Looking at screen…" or "Working…"
 pub fn format_active_status_with_pin(
     current_action: Option<&str>,
     pin: Option<&crate::control::pin::PinSummary>,
 ) -> String {
     let base = match current_action.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(action) => format!("Working · {action}…"),
+        Some(action) => format!("Working · {}…", present_participle_action(action)),
         None => "Working…".to_owned(),
     };
     match pin {
@@ -697,14 +745,22 @@ mod tests {
         assert_eq!(format_relative_age(Duration::from_secs(125)), "2m ago");
         assert_eq!(format_relative_age(Duration::from_secs(3700)), "1h ago");
 
-        assert_eq!(format_idle_status(None, None), "Armed / Idle");
+        assert_eq!(format_idle_status(None, None), "Ready");
         assert_eq!(
             format_idle_status(Some("click"), Some(Duration::from_secs(4))),
-            "Armed / Idle · Last: click · 4s ago"
+            "Ready · Clicked 4s ago"
+        );
+        assert_eq!(
+            format_idle_status(Some("observe"), Some(Duration::from_secs(125))),
+            "Ready · Checked screen 2m ago"
         );
         assert_eq!(
             format_idle_status(Some("scroll"), None),
-            "Armed / Idle · Last: scroll"
+            "Ready · Scrolled"
+        );
+        assert_eq!(
+            format_active_status_with_pin(Some("observe"), None),
+            "Working · Looking at screen…"
         );
 
         assert_eq!(

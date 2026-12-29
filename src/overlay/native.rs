@@ -144,6 +144,10 @@ enum Command {
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
     SetStatusOverride(Option<Arc<str>>),
+    SetLiveStatus {
+        active: bool,
+        status: Option<Arc<str>>,
+    },
     SetLivePaused {
         paused: bool,
         status: Option<Arc<str>>,
@@ -200,6 +204,26 @@ pub fn set_live_hud_status(status: Option<String>) {
     {
         let _ = tx.send((
             Command::SetStatusOverride(status.map(Arc::from)),
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's status text and active/ready visual state
+/// (`active == true` renders Emerald `Running` + Stop; `active == false` renders muted `Ready` without Stop).
+pub fn set_live_hud_activity(active: bool, status: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetLiveStatus {
+                active,
+                status: status.map(Arc::from),
+            },
             Box::new(|_| {}),
         ));
         if let Some(wake) = wake {
@@ -1160,6 +1184,19 @@ impl<S: Surfaces> Hud<S> {
                     None => self.ready_scene()?,
                 };
                 scene.pill = PillState::Ready;
+                self.present(scene, false)
+            }
+            Command::SetLiveStatus { active, status } => {
+                self.live_status_override = status;
+                let mut scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                scene.pill = if active {
+                    PillState::Running
+                } else {
+                    PillState::Ready
+                };
                 self.present(scene, false)
             }
             Command::SetLivePaused { paused, status } => {

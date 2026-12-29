@@ -226,6 +226,7 @@ impl Owner {
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.auto_resume_at = None;
+            self.takeover_until = None;
             self.motion.clear();
             self.authority.reactivate();
             let _ = crate::hud_session::notify_paused_default(false, None);
