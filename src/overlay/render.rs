@@ -1431,6 +1431,26 @@ impl Marks<'_> {
         }
     }
 
+    fn click_ripple(&mut self, (x, y): (f32, f32), progress: f32) {
+        let s = self.scale;
+        let t = progress.clamp(0.0, 1.0);
+        let fade = (1.0 - t).max(0.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        if let Some(flash) = PathBuilder::from_circle(x, y, (8.0 + 18.0 * eased) * s) {
+            self.mark(&flash, 2.);
+            fill(self.pixels, &flash, alpha(EMERALD, 0.26 * fade * fade));
+        }
+        if let Some(outer) = PathBuilder::from_circle(x, y, (8.0 + 28.0 * eased) * s) {
+            self.mark(&outer, 4.);
+            stroke(self.pixels, &outer, alpha(COAL, 0.75 * fade), 4.5 * s);
+            stroke(self.pixels, &outer, alpha(EMERALD, fade), 2.6 * s);
+        }
+        if let Some(inner) = PathBuilder::from_circle(x, y, (5.0 + 18.0 * eased) * s) {
+            self.mark(&inner, 2.);
+            stroke(self.pixels, &inner, alpha(PURE_WHITE, 0.9 * fade), 1.6 * s);
+        }
+    }
+
     fn target(&mut self, b: Option<Rect>, (x, y): (f32, f32), opacity: f32) {
         let s = self.scale;
         if let Some(rect) = b
@@ -1589,7 +1609,7 @@ impl Renderer {
             marks.ring((u, v), 8., 1.);
         }
         if let Some((p, t)) = cues.ripple {
-            marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
+            marks.click_ripple(point(p), t);
         }
         if let Some(text) = &cues.shortcut {
             let mut badge = layout.badge(&mut self.fonts, text);

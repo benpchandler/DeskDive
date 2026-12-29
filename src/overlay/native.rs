@@ -144,6 +144,7 @@ enum Command {
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
     SetStatusOverride(Option<Arc<str>>),
+    EmitLiveCue(HudCueKind),
     DismissLiveHud,
     EnsureVisible,
     Hide,
@@ -197,6 +198,21 @@ pub fn set_live_hud_status(status: Option<String>) {
             Command::SetStatusOverride(status.map(Arc::from)),
             Box::new(|_| {}),
         ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Forward a live visual cue (`Target`, `Pointer`, `Click`, `Drag`, `ActionFinished`) directly
+/// into the running `NativeOverlay` (used by `hud-session` to render click highlights, ripples,
+/// and pointer trails for MCP/CLI clients).
+pub fn emit_live_hud_cue(kind: HudCueKind) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::EmitLiveCue(kind), Box::new(|_| {})));
         if let Some(wake) = wake {
             wake();
         }
@@ -1120,6 +1136,35 @@ impl<S: Surfaces> Hud<S> {
                     None => self.ready_scene()?,
                 };
                 self.present(scene, false)
+            }
+            Command::EmitLiveCue(kind) => {
+                if self.scene.is_none() {
+                    let scene = self.ready_scene()?;
+                    self.present(scene, false)?;
+                }
+                let now = Instant::now();
+                self.live = true;
+                self.retired = false;
+                if let HudCueKind::Pointer { at } = kind {
+                    self.shared.trail.lock().unwrap().push_live(at, now);
+                } else {
+                    self.animation.accept(
+                        &PillState::Running,
+                        HudCue {
+                            generation_id: self.context.generation_id,
+                            seq: 0,
+                            at: now,
+                            kind,
+                        },
+                        self.windows.supports_partial_canvas_updates(),
+                    );
+                }
+                self.next_frame = now + FRAME;
+                if self.hidden == 0 {
+                    self.paint(now, false, false)?;
+                    self.set_mapped(true)?;
+                }
+                Ok(())
             }
             Command::DismissLiveHud => {
                 self.live_status_override = None;

@@ -38,6 +38,9 @@ impl Feedback {
         // The owner may still be draining a cancelled job before presenting
         // the next generation. Do not add feedback to the retiring HUD.
         if !self.token.is_cancelled() {
+            if let Some(session_cue) = crate::hud_session::HudSessionCue::from_hud_cue_kind(&kind) {
+                let _ = crate::hud_session::emit_cue_default(session_cue);
+            }
             self.overlay.feedback(HudCue {
                 generation_id: self.generation_id,
                 seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
@@ -345,7 +348,9 @@ impl DesktopBackend for ActionFeedback {
                         | Primitive::Scroll { .. }
                 );
             let action = self.desktop.apply_paced(id, primitive, pacing, token);
-            let receipt = if !glide || !self.cues.motion_trail {
+            let trail_active =
+                self.cues.motion_trail || crate::hud_session::is_socket_available();
+            let receipt = if !glide || !trail_active {
                 action.await?
             } else {
                 let cues = self.cues.clone();
@@ -361,7 +366,7 @@ impl DesktopBackend for ActionFeedback {
                 state.pointer = pointer;
                 drop(state);
                 if sampled
-                    && self.cues.motion_trail
+                    && trail_active
                     && let Some(at) = pointer.at
                 {
                     self.cues.send(HudCueKind::Pointer { at });

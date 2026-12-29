@@ -48,6 +48,14 @@ impl MotionTrail {
         self.samples.push_back((point, cue.at));
     }
 
+    pub(super) fn push_live(&mut self, point: Point, at: Instant) {
+        self.enabled = true;
+        if self.samples.len() == TRAIL_CAPACITY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((point, at));
+    }
+
     pub(super) fn paint(&mut self, now: Instant, cues: &mut Cues) {
         self.samples
             .retain(|&(_, at)| now.saturating_duration_since(at) < TRAIL_LIFE);
@@ -234,7 +242,14 @@ impl Animation {
                     self.drag = None;
                 }
             }
-            HudCueKind::Target(t) => {
+            HudCueKind::Target(mut t) => {
+                if t.bounds.is_none()
+                    && let Some((prev, _)) = self.target
+                    && prev.point == t.point
+                    && prev.bounds.is_some()
+                {
+                    t.bounds = prev.bounds;
+                }
                 self.target = Some((t, cue.at));
                 self.finished = None;
             }

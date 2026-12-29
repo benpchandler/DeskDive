@@ -35,6 +35,58 @@ pub struct HudSessionStatus {
     pub pin: Option<crate::control::pin::PinSummary>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HudSessionCue {
+    Target {
+        point: (i32, i32),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<Rect>,
+    },
+    Click {
+        at: (i32, i32),
+    },
+    Pointer {
+        at: (i32, i32),
+    },
+    Drag {
+        from: (i32, i32),
+        to: (i32, i32),
+    },
+    ActionFinished,
+}
+
+impl HudSessionCue {
+    pub fn from_hud_cue_kind(kind: &crate::overlay::HudCueKind) -> Option<Self> {
+        match kind {
+            crate::overlay::HudCueKind::Target(target) => Some(Self::Target {
+                point: target.point,
+                bounds: target.bounds,
+            }),
+            crate::overlay::HudCueKind::Click { at } => Some(Self::Click { at: *at }),
+            crate::overlay::HudCueKind::Pointer { at } => Some(Self::Pointer { at: *at }),
+            crate::overlay::HudCueKind::Drag { from, to } => Some(Self::Drag {
+                from: *from,
+                to: *to,
+            }),
+            crate::overlay::HudCueKind::ActionFinished => Some(Self::ActionFinished),
+            _ => None,
+        }
+    }
+
+    pub fn into_hud_cue_kind(self) -> crate::overlay::HudCueKind {
+        match self {
+            Self::Target { point, bounds } => {
+                crate::overlay::HudCueKind::Target(crate::overlay::HudTarget { point, bounds })
+            }
+            Self::Click { at } => crate::overlay::HudCueKind::Click { at },
+            Self::Pointer { at } => crate::overlay::HudCueKind::Pointer { at },
+            Self::Drag { from, to } => crate::overlay::HudCueKind::Drag { from, to },
+            Self::ActionFinished => crate::overlay::HudCueKind::ActionFinished,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HudSessionRequest {
@@ -45,6 +97,9 @@ pub enum HudSessionRequest {
     },
     SetAgentNote {
         note: Option<phase2::AgentNote>,
+    },
+    EmitCue {
+        cue: HudSessionCue,
     },
     Capture {
         display_id: u32,
@@ -91,6 +146,7 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 pub trait HudSessionHost: Send + Sync + 'static {
     fn show_status(&self, text: String);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
+    fn emit_cue(&self, cue: HudSessionCue);
     fn dismiss(&self);
     fn hud_window_ids(&self) -> [u32; 3];
     fn capture(
@@ -112,6 +168,10 @@ impl HudSessionHost for NativeHudSessionHost {
 
     fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
         crate::overlay::publish_live_agent_note(note);
+    }
+
+    fn emit_cue(&self, cue: HudSessionCue) {
+        crate::overlay::emit_live_hud_cue(cue.into_hud_cue_kind());
     }
 
     fn dismiss(&self) {
@@ -404,6 +464,11 @@ mod unix_impl {
                                 let status = state.lock().await.status(host.hud_window_ids());
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
+                            HudSessionRequest::EmitCue { cue } => {
+                                host.emit_cue(cue);
+                                let status = state.lock().await.status(host.hud_window_ids());
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
                             HudSessionRequest::Capture { display_id, bounds, target_size } => {
                                 let started = Instant::now();
                                 let host_clone = host.clone();
@@ -487,6 +552,19 @@ mod unix_impl {
             (HudSessionResponse::Status(s), _) => Ok(s),
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_agent_note reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn emit_cue_at(path: &Path, cue: HudSessionCue) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::EmitCue { cue },
+            Duration::from_millis(120),
+        )? {
+            (HudSessionResponse::Status(s), _) => Ok(s),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected emit_cue reply: {other:?}"
             ))),
         }
     }
@@ -664,6 +742,44 @@ mod unix_impl {
             .is_some()
     }
 
+    /// Fast check for whether a resident `hud-session` socket is currently available.
+    pub fn is_socket_available() -> bool {
+        if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
+            return false;
+        }
+        if cfg!(test) && std::env::var_os(HUD_SOCKET_ENV).is_none() {
+            return false;
+        }
+        default_socket_path().is_ok_and(|p| p.exists())
+    }
+
+    /// Queue a visual cue (`Target`, `Pointer`, `Click`, `Drag`, `ActionFinished`) for the
+    /// resident `hud-session` host on a dedicated ordered background thread so pointer glides
+    /// and clicks are never blocked by IPC round-trips.
+    pub fn emit_cue_default(cue: HudSessionCue) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
+        static SENDER: std::sync::OnceLock<std::sync::mpsc::SyncSender<HudSessionCue>> =
+            std::sync::OnceLock::new();
+        let tx = SENDER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<HudSessionCue>(128);
+            let _ = std::thread::Builder::new()
+                .name("deskdive-hud-cue".into())
+                .spawn(move || {
+                    while let Ok(cue) = rx.recv() {
+                        if let Ok(path) = default_socket_path()
+                            && path.exists()
+                        {
+                            let _ = emit_cue_at(&path, cue);
+                        }
+                    }
+                });
+            tx
+        });
+        tx.try_send(cue).is_ok()
+    }
+
     pub fn revoke_default() -> io::Result<bool> {
         let path = default_socket_path()?;
         revoke_at(&path)
@@ -716,6 +832,12 @@ mod fallback_impl {
     pub fn notify_agent_note_default(_note: Option<phase2::AgentNote>) -> bool {
         false
     }
+    pub fn is_socket_available() -> bool {
+        false
+    }
+    pub fn emit_cue_default(_cue: HudSessionCue) -> bool {
+        false
+    }
     pub fn revoke_default() -> io::Result<bool> {
         Ok(false)
     }
@@ -736,6 +858,7 @@ mod tests {
     struct FakeHudHost {
         statuses: StdMutex<Vec<String>>,
         notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
+        cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
         stream_stopped: AtomicBool,
         captures: AtomicUsize,
@@ -747,6 +870,7 @@ mod tests {
             Self {
                 statuses: StdMutex::new(Vec::new()),
                 notes: StdMutex::new(Vec::new()),
+                cues: StdMutex::new(Vec::new()),
                 dismissed: AtomicBool::new(false),
                 stream_stopped: AtomicBool::new(false),
                 captures: AtomicUsize::new(0),
@@ -761,6 +885,9 @@ mod tests {
         }
         fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
             self.notes.lock().unwrap().push(note);
+        }
+        fn emit_cue(&self, cue: HudSessionCue) {
+            self.cues.lock().unwrap().push(cue);
         }
         fn dismiss(&self) {
             self.dismissed.store(true, Ordering::SeqCst);
@@ -858,6 +985,26 @@ mod tests {
         let (img2, warm2, _) = capture_at(&sock, 1, bounds, Some((16, 12))).expect("warm capture");
         assert!(warm2);
         assert_eq!(img2.dimensions(), (16, 12));
+
+        // 3b. Visual click/pointer cues forward in FIFO order over the socket.
+        let target_cue = HudSessionCue::Target {
+            point: (320, 180),
+            bounds: Some(Rect {
+                x: 296,
+                y: 164,
+                width: 48,
+                height: 32,
+            }),
+        };
+        let ptr_cue = HudSessionCue::Pointer { at: (300, 170) };
+        let click_cue = HudSessionCue::Click { at: (320, 180) };
+        emit_cue_at(&sock, target_cue.clone()).expect("emit target");
+        emit_cue_at(&sock, ptr_cue.clone()).expect("emit pointer");
+        emit_cue_at(&sock, click_cue.clone()).expect("emit click");
+        {
+            let cues = host.cues.lock().unwrap();
+            assert_eq!(cues.as_slice(), &[target_cue, ptr_cue, click_cue]);
+        }
 
         // 4. Revoke dismisses HUD, stops stream, removes socket, and exits server cleanly.
         assert!(revoke_at(&sock).expect("revoke"));

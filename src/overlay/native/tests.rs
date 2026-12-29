@@ -3569,3 +3569,51 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     let bottom = before.height() as usize;
     assert!(rows(&before, bottom - 50, bottom) == rows(after, bottom - 50, bottom));
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_hud_session_cues_render_target_trail_and_click_ripple_while_ready() {
+    let mut hud = live_hud();
+    hud.request(Command::SetStatusOverride(Some(Arc::from(
+        "Working · click…",
+    ))))
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Ready);
+
+    let target_box = Rect {
+        x: -164,
+        y: 184,
+        width: 48,
+        height: 32,
+    };
+    hud.request(Command::EmitLiveCue(HudCueKind::Target(HudTarget {
+        point: (-140, 200),
+        bounds: Some(target_box),
+    })))
+    .unwrap();
+    // Subsequent bounds-less target at the same point preserves the highlight box.
+    hud.request(Command::EmitLiveCue(HudCueKind::Target(HudTarget {
+        point: (-140, 200),
+        bounds: None,
+    })))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Pointer {
+        at: (-220, 200),
+    }))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Pointer {
+        at: (-140, 200),
+    }))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Click {
+        at: (-140, 200),
+    }))
+    .unwrap();
+
+    assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
+
+    hud.request(Command::EmitLiveCue(HudCueKind::ActionFinished))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(750)).await;
+    hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}

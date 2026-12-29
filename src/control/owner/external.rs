@@ -955,11 +955,6 @@ impl Owner {
                                             bounds: Some(highlight_box),
                                         },
                                     ));
-                                    if matches!(action, Action::Click { .. }) {
-                                        cues.send(crate::overlay::HudCueKind::Click {
-                                            at: (px, py),
-                                        });
-                                    }
                                 }
                             }
                         }

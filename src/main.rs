@@ -344,7 +344,11 @@ async fn launch(
         Command::Run { headless, .. } => *headless,
         _ => false,
     };
-    let overlay: Arc<dyn Overlay> = if headless {
+    let use_resident_hud = cfg!(target_os = "macos")
+        && matches!(command, Command::Mcp { headless: false, .. })
+        && !std::env::var_os(deskdive::hud_session::DISABLE_HUD_SESSION_ENV)
+            .is_some_and(|v| v == "1" || v == "true");
+    let overlay: Arc<dyn Overlay> = if headless || use_resident_hud {
         Arc::new(overlay::NoopOverlay::new())
     } else {
         match overlay::platform_overlay_with_options(hud.clone()) {
@@ -424,7 +428,7 @@ async fn launch(
         &app,
         ledger,
         Some(&hud),
-        (!headless).then(deskdive::tray::platform_tray),
+        (!(headless || use_resident_hud)).then(deskdive::tray::platform_tray),
         claim,
         resident.then(|| desktop.clone()),
     )?;
