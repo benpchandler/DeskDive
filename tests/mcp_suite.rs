@@ -3357,3 +3357,45 @@ async fn mcp_window_attention_and_dismissible_bubbles_roundtrip() {
     );
     assert_eq!(replies[5]["result"]["structuredContent"]["count"], 0);
 }
+
+#[tokio::test]
+async fn mcp_hud_progress_reports_live_model_and_client_label() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": {"name": "Antigravity", "version": "1.0"}
+                }
+            }),
+            call(2, "hud_progress", json!({"step": "Observing"})),
+            call(
+                3,
+                "hud_progress",
+                json!({"step": "Opening Mail", "model": "Gemini Neon High", "current": 1, "total": 3}),
+            ),
+            call(4, "hud_progress", json!({"done": true})),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 4);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["active_model"],
+        "Antigravity"
+    );
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["active_model"],
+        "Gemini Neon High · Antigravity"
+    );
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["active_model"],
+        "Gemini Neon High · Antigravity"
+    );
+}

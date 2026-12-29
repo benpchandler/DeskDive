@@ -144,6 +144,7 @@ enum Command {
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
     SetWindowAttention(Option<phase2::WindowAttention>),
+    SetActiveRoute(Option<String>),
     SetStatusOverride(Option<Arc<str>>),
     SetLiveStatus {
         active: bool,
@@ -192,6 +193,20 @@ pub fn publish_live_window_attention(attention: Option<phase2::WindowAttention>)
         && let Some(tx) = weak_tx.upgrade()
     {
         let _ = tx.send((Command::SetWindowAttention(attention), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live active LLM model / client label displayed in the Quick Panel header
+/// (replacing "No model bound").
+pub fn set_live_hud_model(model: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetActiveRoute(model), Box::new(|_| {})));
         if let Some(wake) = wake {
             wake();
         }
@@ -1207,6 +1222,21 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::SetWindowAttention(attention) => {
                 self.live_window_attention = attention;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::SetActiveRoute(route) => {
+                let normalized = route
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if self.chrome.model.active_route == normalized {
+                    return Ok(());
+                }
+                self.chrome.model.active_route = normalized;
+                self.chrome.panel_gen = self.chrome.panel_gen.wrapping_add(1);
                 let scene = match self.scene.clone() {
                     Some(scene) => scene,
                     None => self.ready_scene()?,

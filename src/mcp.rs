@@ -413,6 +413,10 @@ pub struct Dispatcher<'a> {
     call_claim_refs: Arc<()>,
     /// Serializes first-time OS lock acquisition between this process's calls.
     call_claim_serial: Arc<tokio::sync::Mutex<()>>,
+    /// MCP client identity from `initialize.params.clientInfo` (e.g. "Antigravity", "Codex").
+    client_name: Mutex<Option<String>>,
+    /// Active LLM model name reported via `hud_progress(model=...)`, `clientInfo.model`, or `DESKDIVE_MODEL`.
+    reported_model: Mutex<Option<String>>,
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -428,6 +432,10 @@ struct ClientSession<'a> {
 
 impl<'a> Dispatcher<'a> {
     pub fn new(host: &'a dyn Host) -> Self {
+        let env_model = std::env::var("DESKDIVE_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             host,
             session: Mutex::default(),
@@ -436,7 +444,31 @@ impl<'a> Dispatcher<'a> {
             call_claim: Arc::default(),
             call_claim_refs: Arc::new(()),
             call_claim_serial: Arc::default(),
+            client_name: Mutex::new(None),
+            reported_model: Mutex::new(env_model),
         }
+    }
+
+    fn active_model_label(&self) -> Option<String> {
+        let model = self.reported_model.lock().unwrap().clone();
+        let client = self.client_name.lock().unwrap().clone();
+        crate::hud_session::format_active_model(model.as_deref(), client.as_deref())
+    }
+
+    fn publish_active_model(&self) -> Option<String> {
+        let label = self.active_model_label();
+        if let Some(ref model_label) = label {
+            let sent = if self.use_hud_session {
+                let _ = crate::hud_session::ensure_running();
+                crate::hud_session::notify_model_default(Some(model_label.clone()))
+            } else {
+                false
+            };
+            if !sent {
+                crate::overlay::set_live_hud_model(Some(model_label.clone()));
+            }
+        }
+        label
     }
 
     fn with_call_claim(mut self, dir: Option<std::path::PathBuf>) -> Self {
@@ -597,6 +629,28 @@ impl Dispatcher<'_> {
         }
         match method {
             "initialize" => {
+                if let Some(info) = params.get("clientInfo").and_then(Value::as_object) {
+                    let client = info
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .or_else(|| info.get("name").and_then(Value::as_str))
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    if let Some(client) = client {
+                        *self.client_name.lock().unwrap() = Some(client);
+                    }
+                    if let Some(model) = info
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        *self.reported_model.lock().unwrap() = Some(model);
+                    }
+                    if self.use_hud_session {
+                        let _ = self.publish_active_model();
+                    }
+                }
                 let version = params["protocolVersion"]
                     .as_str()
                     .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
@@ -761,11 +815,12 @@ fn tools() -> Value {
                 "body":{"type":"string","description":"Message text to display in the bubble (required for action='push')."},
                 "tone":{"type":"string","enum":["info","attention","urgent"],"default":"info"}
             },"additionalProperties":false}},
-        {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
+        {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass your LLM model name in `model` on the first call of a task so the Quick Panel displays the active model. Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
             "type":"object","properties":{
                 "step":{"type":"string","description":"Short plain-English description of what you are doing right now (e.g. 'Opening Tuile in Spotlight')."},
                 "current":{"type":"integer","minimum":0,"maximum":999,"description":"Current step number n in an n/x task sequence."},
                 "total":{"type":"integer","minimum":1,"maximum":999,"description":"Total steps x in an n/x task sequence."},
+                "model":{"type":"string","description":"Active LLM model name driving DeskDive (e.g. 'Gemini Neon High', 'Claude Opus 4.6', 'GPT-5.4'). Displayed in the DeskDive Quick Panel."},
                 "done":{"type":"boolean","default":false,"description":"Clear the active step and progress ring and return the pill to Ready."}
             },"additionalProperties":false}},
         {"name":"session_status","description":"Read session state, look up a result, or take a HUD command addressed to this client.","inputSchema":{
@@ -792,11 +847,12 @@ struct McpHudProgressArgs {
     step: Option<String>,
     current: Option<u16>,
     total: Option<u16>,
+    model: Option<String>,
     #[serde(default)]
     done: bool,
 }
 
-fn handle_mcp_hud_progress(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+fn handle_mcp_hud_progress(dispatcher: &Dispatcher<'_>, args: Value) -> Result<Value, Value> {
     let req: McpHudProgressArgs = params(args)?;
     let progress = match (req.current, req.total) {
         (Some(current), Some(total)) if total > 0 => Some(crate::hud_session::TaskProgress {
@@ -811,11 +867,19 @@ fn handle_mcp_hud_progress(args: Value, use_hud_session: bool) -> Result<Value, 
             ));
         }
     };
+    if let Some(model) = req
+        .model
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        *dispatcher.reported_model.lock().unwrap() = Some(model);
+    }
+    let active_model = dispatcher.publish_active_model();
     let step = req
         .step
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let updated_resident = if use_hud_session {
+    let updated_resident = if dispatcher.use_hud_session {
         let _ = crate::hud_session::ensure_running();
         crate::hud_session::notify_progress_default(step.clone(), progress, req.done).is_some()
     } else {
@@ -846,6 +910,7 @@ fn handle_mcp_hud_progress(args: Value, use_hud_session: bool) -> Result<Value, 
             "resident_hud": updated_resident,
             "step": step,
             "progress": progress,
+            "active_model": active_model,
             "done": req.done,
         }),
         false,
@@ -1359,6 +1424,7 @@ impl Dispatcher<'_> {
                 && crate::hud_session::ensure_running().is_some()
                 && crate::hud_session::notify_activity_default(true, Some(action.clone()))
                     .is_some();
+            let _ = self.publish_active_model();
             if resident_ready {
                 _hud_guard = Some(HudActivityGuard { action });
             } else {
@@ -1447,7 +1513,7 @@ impl Dispatcher<'_> {
             "overlay_teleprompter" => handle_mcp_teleprompter(args),
             "overlay_window_attention" => handle_mcp_window_attention(args, self.use_hud_session),
             "overlay_bubble" => handle_mcp_bubble(args, self.use_hud_session),
-            "hud_progress" => handle_mcp_hud_progress(args, self.use_hud_session),
+            "hud_progress" => handle_mcp_hud_progress(self, args),
             _ => Err(error(-32602, "Unknown tool")),
         }
     }

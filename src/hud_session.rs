@@ -56,6 +56,24 @@ pub struct HudSessionStatus {
     pub progress: Option<TaskProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+}
+
+/// Format an active model/client display label for the HUD Quick Panel header.
+/// Prefers explicit LLM model name (e.g. `Gemini Neon High · Antigravity`), falling
+/// back cleanly to the connected MCP client name when no explicit LLM model is supplied.
+pub fn format_active_model(model: Option<&str>, client: Option<&str>) -> Option<String> {
+    let m = model.map(str::trim).filter(|s| !s.is_empty());
+    let c = client.map(str::trim).filter(|s| !s.is_empty());
+    match (m, c) {
+        (Some(m), Some(c)) if !m.eq_ignore_ascii_case(c) && !m.to_ascii_lowercase().contains(&c.to_ascii_lowercase()) => {
+            Some(format!("{m} · {c}"))
+        }
+        (Some(m), _) => Some(m.to_owned()),
+        (None, Some(c)) => Some(c.to_owned()),
+        (None, None) => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +141,9 @@ pub enum HudSessionRequest {
     },
     SetWindowAttention {
         attention: Option<phase2::WindowAttention>,
+    },
+    SetModel {
+        model: Option<String>,
     },
     PushBubble {
         id: Option<String>,
@@ -198,6 +219,7 @@ pub trait HudSessionHost: Send + Sync + 'static {
     fn set_paused(&self, paused: bool, text: String, progress: Option<(u16, u16)>);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
     fn set_window_attention(&self, attention: Option<phase2::WindowAttention>);
+    fn set_active_model(&self, model: Option<String>);
     fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]);
     fn bind_bubble_dismiss(&self, _cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {}
     fn emit_cue(&self, cue: HudSessionCue);
@@ -230,6 +252,10 @@ impl HudSessionHost for NativeHudSessionHost {
 
     fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
         crate::overlay::publish_live_window_attention(attention);
+    }
+
+    fn set_active_model(&self, model: Option<String>) {
+        crate::overlay::set_live_hud_model(model);
     }
 
     fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
@@ -307,6 +333,7 @@ struct SessionState {
     last_action_at: Option<Instant>,
     progress: Option<TaskProgress>,
     step_override: Option<String>,
+    active_model: Option<String>,
     bubbles: phase2::MessageBubbleStore,
 }
 
@@ -324,6 +351,7 @@ impl SessionState {
             last_action_at: None,
             progress: None,
             step_override: None,
+            active_model: None,
             bubbles: phase2::MessageBubbleStore::new(),
         }
     }
@@ -378,6 +406,7 @@ impl SessionState {
             pin: crate::control::pin::active_summary(),
             progress: self.progress,
             step: self.step_override.clone(),
+            active_model: self.active_model.clone(),
         }
     }
 
@@ -754,6 +783,18 @@ mod unix_impl {
                                 let status = state.lock().await.status(host.hud_window_ids());
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
+                            HudSessionRequest::SetModel { model } => {
+                                let normalized = model
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                let status = {
+                                    let mut s = state.lock().await;
+                                    s.active_model = normalized.clone();
+                                    s.status(host.hud_window_ids())
+                                };
+                                host.set_active_model(normalized);
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
                             HudSessionRequest::PushBubble { id, title, body, tone } => {
                                 let bubbles = {
                                     let mut s = state.lock().await;
@@ -904,6 +945,22 @@ mod unix_impl {
             }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_window_attention reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_model_at(path: &Path, model: Option<String>) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetModel { model },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_model reply: {other:?}"
             ))),
         }
     }
@@ -1252,6 +1309,16 @@ mod unix_impl {
             .is_some()
     }
 
+    pub fn notify_model_default(model: Option<String>) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
+        default_socket_path()
+            .ok()
+            .and_then(|p| set_model_at(&p, model).ok())
+            .is_some()
+    }
+
     pub fn push_bubble_default(
         id: Option<String>,
         title: Option<String>,
@@ -1396,6 +1463,9 @@ mod fallback_impl {
     pub fn notify_window_attention_default(_attention: Option<phase2::WindowAttention>) -> bool {
         false
     }
+    pub fn notify_model_default(_model: Option<String>) -> bool {
+        false
+    }
     pub fn push_bubble_default(
         _id: Option<String>,
         _title: Option<String>,
@@ -1448,6 +1518,7 @@ mod tests {
         progress_updates: StdMutex<Vec<(bool, String, Option<(u16, u16)>)>>,
         notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
         attentions: StdMutex<Vec<Option<phase2::WindowAttention>>>,
+        models: StdMutex<Vec<Option<String>>>,
         bubble_snapshots: StdMutex<Vec<Vec<phase2::MessageBubble>>>,
         cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
@@ -1463,6 +1534,7 @@ mod tests {
                 progress_updates: StdMutex::new(Vec::new()),
                 notes: StdMutex::new(Vec::new()),
                 attentions: StdMutex::new(Vec::new()),
+                models: StdMutex::new(Vec::new()),
                 bubble_snapshots: StdMutex::new(Vec::new()),
                 cues: StdMutex::new(Vec::new()),
                 dismissed: AtomicBool::new(false),
@@ -1493,6 +1565,9 @@ mod tests {
         }
         fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
             self.attentions.lock().unwrap().push(attention);
+        }
+        fn set_active_model(&self, model: Option<String>) {
+            self.models.lock().unwrap().push(model);
         }
         fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
             self.bubble_snapshots.lock().unwrap().push(bubbles.to_vec());
@@ -1789,6 +1864,25 @@ mod tests {
 
         let after_all = dismiss_bubble_at(&sock, None).expect("dismiss all");
         assert!(after_all.is_empty());
+
+        let with_model = set_model_at(&sock, Some("Gemini Neon High · Antigravity".into()))
+            .expect("set model");
+        assert_eq!(
+            with_model.active_model.as_deref(),
+            Some("Gemini Neon High · Antigravity")
+        );
+        assert_eq!(
+            host.models.lock().unwrap().as_slice(),
+            &[Some("Gemini Neon High · Antigravity".to_owned())]
+        );
+        assert_eq!(
+            format_active_model(Some("Gemini Neon High"), Some("Antigravity")).as_deref(),
+            Some("Gemini Neon High · Antigravity")
+        );
+        assert_eq!(
+            format_active_model(None, Some("Antigravity")).as_deref(),
+            Some("Antigravity")
+        );
 
         assert!(revoke_at(&sock).expect("revoke"));
         server.await.expect("server join").expect("server ok");
