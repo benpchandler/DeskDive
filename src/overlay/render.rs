@@ -1221,14 +1221,22 @@ impl Renderer {
                     StatusListening
                 }
                 PillState::Paused => {
-                    for dx in [-3., 3.] {
-                        segment(
+                    if layout.status_override.is_some() {
+                        fill(
                             &mut p,
-                            (x + dx * s, y - 5. * s),
-                            (x + dx * s, y + 5. * s),
+                            &PathBuilder::from_circle(x, y, 5. * s).unwrap(),
                             AMBER,
-                            3.,
                         );
+                    } else {
+                        for dx in [-3., 3.] {
+                            segment(
+                                &mut p,
+                                (x + dx * s, y - 5. * s),
+                                (x + dx * s, y + 5. * s),
+                                AMBER,
+                                3.,
+                            );
+                        }
                     }
                     if let Some(r) = layout.resume {
                         let cx = r.x as f32 + r.width as f32 / 2.;
@@ -1243,17 +1251,25 @@ impl Renderer {
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        EMERALD,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
+                    if layout.status_override.is_some() {
+                        fill(
+                            &mut p,
+                            &PathBuilder::from_circle(x, y, 5. * s).unwrap(),
+                            EMERALD,
+                        );
+                    } else {
+                        fill(
+                            &mut p,
+                            &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+                            EMERALD,
+                        );
+                        stroke(
+                            &mut p,
+                            &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+                            INK,
+                            2. * s,
+                        );
+                    }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
                         Some(HudPhase::Locating) => PhaseLocating,
@@ -1272,7 +1288,7 @@ impl Renderer {
                         fill(&mut p, &path, MUTED);
                         StatusStopped
                     } else if layout.status_override.is_some() {
-                        fill(&mut p, &path, MUTED);
+                        fill(&mut p, &path, EMERALD);
                         StatusReady
                     } else {
                         stroke(&mut p, &path, INK, 1.8 * s);
