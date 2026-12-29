@@ -564,6 +564,127 @@ impl AgentNoteStore {
     }
 }
 
+/// Window-level attention outline ("Needs you in this app") drawn around a target
+/// window's backing-pixel bounds on the capture-excluded HUD canvas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowAttention {
+    pub bounds: Rect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl WindowAttention {
+    pub fn badge_text(&self) -> String {
+        if let Some(label) = self
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return label.to_owned();
+        }
+        match self.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(app) => format!("Needs you in {app}"),
+            None => "Needs your attention".into(),
+        }
+    }
+}
+
+/// Visual tone for a dismissible on-screen message bubble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BubbleTone {
+    #[default]
+    Info,
+    Attention,
+    Urgent,
+}
+
+/// One floating, click-to-dismiss on-screen message bubble.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageBubble {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub tone: BubbleTone,
+}
+
+pub const MAX_MESSAGE_BUBBLES: usize = 5;
+
+/// Bounded FIFO store of active on-screen message bubbles (oldest evicted past `MAX_MESSAGE_BUBBLES`).
+#[derive(Clone, Debug, Default)]
+pub struct MessageBubbleStore {
+    next_id: u64,
+    bubbles: Vec<MessageBubble>,
+}
+
+impl MessageBubbleStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(
+        &mut self,
+        id: Option<String>,
+        title: Option<String>,
+        body: impl Into<String>,
+        tone: BubbleTone,
+    ) -> Option<MessageBubble> {
+        let body = body.into().trim().to_owned();
+        if body.is_empty() {
+            return None;
+        }
+        let title = title
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let id = id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                self.next_id += 1;
+                format!("bubble-{}", self.next_id)
+            });
+        let bubble = MessageBubble {
+            id: id.clone(),
+            title,
+            body,
+            tone,
+        };
+        if let Some(pos) = self.bubbles.iter().position(|b| b.id == id) {
+            self.bubbles[pos] = bubble.clone();
+        } else {
+            self.bubbles.push(bubble.clone());
+            while self.bubbles.len() > MAX_MESSAGE_BUBBLES {
+                self.bubbles.remove(0);
+            }
+        }
+        Some(bubble)
+    }
+
+    pub fn dismiss(&mut self, id: Option<&str>) -> usize {
+        match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => {
+                let before = self.bubbles.len();
+                self.bubbles.retain(|b| b.id != target);
+                before - self.bubbles.len()
+            }
+            None => {
+                let count = self.bubbles.len();
+                self.bubbles.clear();
+                count
+            }
+        }
+    }
+
+    pub fn list(&self) -> Vec<MessageBubble> {
+        self.bubbles.clone()
+    }
+}
+
 /// Teleprompter configuration bounds.
 pub const TELEPROMPTER_MIN_SPEED: f32 = 0.5;
 pub const TELEPROMPTER_MAX_SPEED: f32 = 2.5;
@@ -1018,5 +1139,82 @@ mod tests {
         tp.hide();
         assert!(!tp.visible);
         assert!(!tp.playing);
+    }
+
+    #[test]
+    fn window_attention_badge_text_uses_label_then_app_then_default() {
+        let bounds = Rect {
+            x: 100,
+            y: 120,
+            width: 800,
+            height: 600,
+        };
+        let custom = WindowAttention {
+            bounds,
+            app: Some("Mail".into()),
+            label: Some("Approve sign-in".into()),
+        };
+        assert_eq!(custom.badge_text(), "Approve sign-in");
+
+        let app_only = WindowAttention {
+            bounds,
+            app: Some("Mail".into()),
+            label: Some("   ".into()),
+        };
+        assert_eq!(app_only.badge_text(), "Needs you in Mail");
+
+        let bare = WindowAttention {
+            bounds,
+            app: None,
+            label: None,
+        };
+        assert_eq!(bare.badge_text(), "Needs your attention");
+    }
+
+    #[test]
+    fn message_bubble_store_stacks_updates_caps_and_dismisses() {
+        let mut store = MessageBubbleStore::new();
+        assert!(store.push(None, None, "   ", BubbleTone::Info).is_none());
+
+        let b1 = store
+            .push(None, Some("Tuile".into()), "Checked TLE-4586", BubbleTone::Info)
+            .unwrap();
+        let b2 = store
+            .push(
+                Some("mail-auth".into()),
+                Some("Mail".into()),
+                "Needs approval",
+                BubbleTone::Attention,
+            )
+            .unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(b1.id, "bubble-1");
+        assert_eq!(b2.id, "mail-auth");
+
+        // Updating an existing ID replaces in place without duplicating.
+        let updated = store
+            .push(
+                Some("mail-auth".into()),
+                Some("Mail".into()),
+                "Approved — continuing",
+                BubbleTone::Info,
+            )
+            .unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(updated.body, "Approved — continuing");
+
+        // Pushing beyond MAX_MESSAGE_BUBBLES evicts oldest.
+        for i in 0..6 {
+            store.push(None, None, format!("msg {i}"), BubbleTone::Info);
+        }
+        assert_eq!(store.list().len(), MAX_MESSAGE_BUBBLES);
+        assert!(!store.list().iter().any(|b| b.id == b1.id));
+
+        // Dismiss by ID removes one; dismiss(None) clears all.
+        let first_id = store.list()[0].id.clone();
+        assert_eq!(store.dismiss(Some(&first_id)), 1);
+        assert_eq!(store.list().len(), MAX_MESSAGE_BUBBLES - 1);
+        assert_eq!(store.dismiss(None), MAX_MESSAGE_BUBBLES - 1);
+        assert!(store.list().is_empty());
     }
 }

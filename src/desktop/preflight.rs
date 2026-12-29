@@ -85,6 +85,29 @@ fn identity_available(
             && (original.lifetime.is_none() || live.lifetime.is_some()))
 }
 
+/// Non-spatial keyboard/text actions remain bound to the same process even when
+/// that process spawns or focuses an auxiliary sibling window/panel (e.g.
+/// Spotlight's autocomplete results panel, Mail's discard sheet, or an Electron
+/// popover). A different process, different app, or missing `process_id` always
+/// fails closed.
+pub fn same_process_foreground(
+    original: Option<&WindowIdentity>,
+    live: Option<&WindowIdentity>,
+) -> bool {
+    if original == live {
+        return true;
+    }
+    match (original, live) {
+        (Some(orig), Some(cur)) => {
+            orig.process_id.is_some()
+                && orig.process_id == cur.process_id
+                && orig.app == cur.app
+                && orig.lifetime == cur.lifetime
+        }
+        _ => false,
+    }
+}
+
 impl TargetBinding {
     /// Compare both approval and effect-edge samples against the same pin.
     /// `sampled` identifies the physical point actually probed, with its tile
@@ -121,11 +144,13 @@ impl TargetBinding {
                 live.hit.as_ref(),
                 native && self.anchor.is_some(),
             )
-            || (native && original.geometry.is_none())
+            || (native && self.anchor.is_some() && original.geometry.is_none())
         {
             return Unavailable;
         }
-        if let Some(before) = original.geometry {
+        if self.anchor.is_some()
+            && let Some(before) = original.geometry
+        {
             let Some(now) = live.geometry else {
                 return Unavailable;
             };
@@ -145,9 +170,14 @@ impl TargetBinding {
                 return Changed;
             }
         }
+        let foreground_changed = if self.anchor.is_some() {
+            original.foreground != live.foreground
+        } else {
+            !same_process_foreground(original.foreground.as_ref(), live.foreground.as_ref())
+        };
         if self.anchor != sampled.map(|p| p.anchor)
             || region != sampled_region
-            || original.foreground != live.foreground
+            || foreground_changed
             || (self.anchor.is_some() && original.geometry != live.geometry)
             || original.hit != live.hit
         {
@@ -354,6 +384,60 @@ mod tests {
         assert_eq!(check(ExternalControl, Some(&left)), Changed);
         assert_eq!(check(ExternalControl, None), Unavailable);
         assert_eq!(check(ExternalCapture, Some(&right)), Unavailable);
+    }
+
+    #[test]
+    fn non_spatial_keys_allow_same_pid_sibling_panels_but_block_other_processes() {
+        let mut target = pin();
+        target.anchor = None;
+        target.evidence.hit = None;
+        target.evidence.foreground = Some(WindowIdentity {
+            id: "20701".into(),
+            app: Some("Spotlight".into()),
+            process_id: Some(777),
+            lifetime: None,
+        });
+
+        // Same PID + same app, different auxiliary window ID (e.g. Spotlight results panel
+        // or Mail discard sheet), even with resized/missing geometry -> Matched.
+        let mut sibling = target.evidence.clone();
+        sibling.foreground.as_mut().unwrap().id = "20702".into();
+        sibling.geometry = None;
+        assert_eq!(target.check(Native, None, &sibling, None), Matched);
+
+        // Different PID (another app hijacking focus, e.g. Slack popping over Spotlight) -> Changed.
+        let mut hijack = target.evidence.clone();
+        hijack.foreground = Some(WindowIdentity {
+            id: "99001".into(),
+            app: Some("Slack".into()),
+            process_id: Some(888),
+            lifetime: None,
+        });
+        assert_eq!(target.check(Native, None, &hijack, None), Changed);
+
+        // Same app name but different PID -> Changed (fail-closed).
+        let mut diff_pid = target.evidence.clone();
+        diff_pid.foreground.as_mut().unwrap().id = "20703".into();
+        diff_pid.foreground.as_mut().unwrap().process_id = Some(999);
+        assert_eq!(target.check(Native, None, &diff_pid, None), Changed);
+
+        // Missing PID on different window ID -> Changed (fail-closed).
+        let mut no_pid = target.evidence.clone();
+        no_pid.foreground.as_mut().unwrap().id = "20704".into();
+        no_pid.foreground.as_mut().unwrap().process_id = None;
+        assert_eq!(target.check(Native, None, &no_pid, None), Changed);
+
+        // Spatial click with same PID + different window ID -> still strictly Changed!
+        let mut spatial = pin();
+        spatial.evidence.foreground = target.evidence.foreground.clone();
+        spatial.evidence.hit = target.evidence.foreground.clone();
+        let point = sample(&spatial);
+        let mut spatial_sibling = spatial.evidence.clone();
+        spatial_sibling.foreground.as_mut().unwrap().id = "20702".into();
+        assert_eq!(
+            spatial.check(Native, None, &spatial_sibling, Some(&point)),
+            Changed
+        );
     }
 
     #[test]

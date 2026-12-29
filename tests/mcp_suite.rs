@@ -118,13 +118,15 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
             assert!(!declarations.contains(name), "MCP advertised {name}");
         }
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
         for name in [
             "desktop_observe",
             "desktop_act",
             "overlay_annotate",
             "overlay_agent_note",
             "overlay_teleprompter",
+            "overlay_window_attention",
+            "overlay_bubble",
             "hud_progress",
             "session_status",
             "session_resume",
@@ -3286,4 +3288,72 @@ async fn mcp_action_block_without_return_observation_chains_next_act() {
     let click_result = &replies[2]["result"];
     assert_eq!(click_result["isError"], false);
     assert_eq!(click_result["structuredContent"]["status"], "executed");
+}
+
+#[tokio::test]
+async fn mcp_window_attention_and_dismissible_bubbles_roundtrip() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "overlay_window_attention",
+                json!({
+                    "action": "show",
+                    "app": "Mail",
+                    "label": "Needs you in Mail",
+                    "bounds": {"x": 120, "y": 90, "width": 700, "height": 500}
+                }),
+            ),
+            call(
+                2,
+                "overlay_window_attention",
+                json!({"action": "clear"}),
+            ),
+            call(
+                3,
+                "overlay_bubble",
+                json!({
+                    "action": "push",
+                    "id": "b1",
+                    "title": "Mail",
+                    "body": "Approve sign-in in Mail",
+                    "tone": "attention"
+                }),
+            ),
+            call(
+                4,
+                "overlay_bubble",
+                json!({
+                    "action": "push",
+                    "id": "b2",
+                    "title": "Tuile",
+                    "body": "Checked TLE-4586"
+                }),
+            ),
+            call(5, "overlay_bubble", json!({"action": "dismiss", "id": "b1"})),
+            call(6, "overlay_bubble", json!({"action": "clear"})),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["active_attention"]["app"],
+        "Mail"
+    );
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert!(replies[1]["result"]["structuredContent"]["active_attention"].is_null());
+
+    assert_eq!(replies[2]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(replies[3]["result"]["structuredContent"]["count"], 2);
+    assert_eq!(replies[4]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(
+        replies[4]["result"]["structuredContent"]["bubbles"][0]["id"],
+        "b2"
+    );
+    assert_eq!(replies[5]["result"]["structuredContent"]["count"], 0);
 }

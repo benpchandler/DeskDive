@@ -307,8 +307,9 @@ impl PolicyGate {
         let target_matches = if live.action.targets_point() {
             original.target == live.target
         } else {
-            // Non-spatial keyboard/text actions remain bound to the same window
-            // even while that window animates its size (e.g. Spotlight expanding).
+            // Non-spatial keyboard/text actions remain bound to the same process
+            // even while that process resizes or opens an auxiliary sibling panel
+            // (e.g. Spotlight autocomplete results or Mail sheets).
             original.target.observation == live.target.observation
                 && original.target.anchor == live.target.anchor
                 && original.target.evidence.binding == live.target.evidence.binding
@@ -316,7 +317,10 @@ impl PolicyGate {
                     == live.target.evidence.topology_revision
                 && original.target.evidence.layout_revision == live.target.evidence.layout_revision
                 && original.target.evidence.source_revision == live.target.evidence.source_revision
-                && original.target.evidence.foreground == live.target.evidence.foreground
+                && crate::desktop::same_process_foreground(
+                    original.target.evidence.foreground.as_ref(),
+                    live.target.evidence.foreground.as_ref(),
+                )
                 && original.target.evidence.hit == live.target.evidence.hit
         };
         if !target_matches
@@ -332,26 +336,28 @@ impl PolicyGate {
             .map_err(PolicyReason::refusal_code)?;
         // A fresh sample has a different monotonic timestamp. Compare the
         // actual findings only, after updating positive protection above.
-        let finding = |e: &Option<EntryEvidence>| {
-            e.as_ref().map(|v| {
-                (
-                    v.window.clone(),
-                    v.sample.source,
-                    v.sample.state,
-                    v.sample.reason,
-                )
-            })
+        let entry_matches = match (&original.entry, &live.entry) {
+            (None, None) => true,
+            (Some(orig), Some(cur)) => {
+                let window_matches = if live.action.targets_point() {
+                    orig.window == cur.window
+                } else {
+                    crate::desktop::same_process_foreground(
+                        orig.window.as_ref(),
+                        cur.window.as_ref(),
+                    )
+                };
+                let sample_matches = orig.sample.source == cur.sample.source
+                    && ((orig.sample.state == cur.sample.state
+                        && orig.sample.reason == cur.sample.reason)
+                        || (orig.sample.state == crate::desktop::EntryState::UnknownFocus
+                            && cur.sample.state == crate::desktop::EntryState::Clear
+                            && cur.sample.reason.is_none()));
+                window_matches && sample_matches
+            }
+            _ => false,
         };
-        let upgraded_to_clear = matches!(
-            (&original.entry, &live.entry),
-            (Some(orig), Some(cur))
-                if orig.window == cur.window
-                    && orig.sample.source == cur.sample.source
-                    && orig.sample.state == crate::desktop::EntryState::UnknownFocus
-                    && cur.sample.state == crate::desktop::EntryState::Clear
-                    && cur.sample.reason.is_none()
-        );
-        if finding(&original.entry) != finding(&live.entry) && !upgraded_to_clear {
+        if !entry_matches {
             return Err(RefusalCode::StaleTarget);
         }
         Ok(bound.decision.combine(local))

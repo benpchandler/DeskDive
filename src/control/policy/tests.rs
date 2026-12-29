@@ -483,3 +483,54 @@ async fn action_rules_cover_all_effects_and_both_kinds_of_hold() {
         state.config.denied_actions.clear();
     }
 }
+
+#[tokio::test]
+async fn policy_recheck_allows_same_pid_sibling_window_for_keys_but_blocks_cross_pid() {
+    let gate = gate();
+    let mut state = PolicyState::default();
+    let mut req = request(PolicyAction::Native(ResolvedStep::Key {
+        chord: vec!["Return".into()],
+    }));
+    req.target.anchor = None;
+    req.target.evidence.hit = None;
+    req.target.evidence.foreground = Some(WindowIdentity {
+        id: "20701".into(),
+        app: Some("Spotlight".into()),
+        process_id: Some(777),
+        lifetime: None,
+    });
+    req.entry = Some(EntryEvidence {
+        window: req.target.evidence.foreground.clone(),
+        sample: EntryEvidenceRef {
+            sampled_mono_us: 100,
+            source: EntrySource::Ax,
+            state: EntryState::Clear,
+            reason: None,
+        },
+    });
+    let bound = gate
+        .evaluate(&mut state, req.clone(), None, CancellationToken::new())
+        .await;
+    assert_eq!(bound.decision(), Pass);
+
+    // Same PID + same app, sibling window ID (e.g. Spotlight results panel) -> Ok(Pass).
+    let mut sibling = req.clone();
+    sibling.target.evidence.foreground.as_mut().unwrap().id = "20702".into();
+    sibling.entry.as_mut().unwrap().window = sibling.target.evidence.foreground.clone();
+    sibling.entry.as_mut().unwrap().sample.sampled_mono_us = 200;
+    assert_eq!(gate.recheck(&mut state, &bound, &sibling), Ok(Pass));
+
+    // Different PID (another app hijacking focus) -> Err(StaleTarget).
+    let mut hijack = req.clone();
+    hijack.target.evidence.foreground = Some(WindowIdentity {
+        id: "99001".into(),
+        app: Some("Slack".into()),
+        process_id: Some(888),
+        lifetime: None,
+    });
+    hijack.entry.as_mut().unwrap().window = hijack.target.evidence.foreground.clone();
+    assert_eq!(
+        gate.recheck(&mut state, &bound, &hijack),
+        Err(RefusalCode::StaleTarget)
+    );
+}

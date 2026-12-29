@@ -35,6 +35,9 @@ fn main() {
             .clone()
             .file(teleprompter)
             .compile("deskdive_teleprompter");
+        let bubbles = "src/overlay/macos/bubbles.m";
+        println!("cargo:rerun-if-changed={bubbles}");
+        build.clone().file(bubbles).compile("deskdive_bubbles");
         build.file(file).compile("deskdive_capture");
         for framework in [
             "AVFoundation",

@@ -121,6 +121,20 @@ pub enum HudSessionRequest {
     SetAgentNote {
         note: Option<phase2::AgentNote>,
     },
+    SetWindowAttention {
+        attention: Option<phase2::WindowAttention>,
+    },
+    PushBubble {
+        id: Option<String>,
+        title: Option<String>,
+        body: String,
+        #[serde(default)]
+        tone: phase2::BubbleTone,
+    },
+    DismissBubble {
+        id: Option<String>,
+    },
+    ListBubbles,
     SetPaused {
         paused: bool,
         reason: Option<String>,
@@ -155,6 +169,9 @@ pub enum HudSessionResponse {
     CaptureUnavailable {
         reason: String,
     },
+    Bubbles {
+        bubbles: Vec<phase2::MessageBubble>,
+    },
     Revoked,
     Error {
         message: String,
@@ -180,6 +197,9 @@ pub trait HudSessionHost: Send + Sync + 'static {
     fn show_status(&self, active: bool, text: String, progress: Option<(u16, u16)>);
     fn set_paused(&self, paused: bool, text: String, progress: Option<(u16, u16)>);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
+    fn set_window_attention(&self, attention: Option<phase2::WindowAttention>);
+    fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]);
+    fn bind_bubble_dismiss(&self, _cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {}
     fn emit_cue(&self, cue: HudSessionCue);
     fn dismiss(&self);
     fn hud_window_ids(&self) -> [u32; 3];
@@ -208,11 +228,25 @@ impl HudSessionHost for NativeHudSessionHost {
         crate::overlay::publish_live_agent_note(note);
     }
 
+    fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
+        crate::overlay::publish_live_window_attention(attention);
+    }
+
+    fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
+        crate::overlay::sync_live_bubbles(bubbles);
+    }
+
+    fn bind_bubble_dismiss(&self, cb: std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        crate::overlay::set_bubble_dismiss_handler(move |id| cb(id));
+    }
+
     fn emit_cue(&self, cue: HudSessionCue) {
         crate::overlay::emit_live_hud_cue(cue.into_hud_cue_kind());
     }
 
     fn dismiss(&self) {
+        crate::overlay::sync_live_bubbles(&[]);
+        crate::overlay::publish_live_window_attention(None);
         crate::overlay::dismiss_live_hud();
     }
 
@@ -273,6 +307,7 @@ struct SessionState {
     last_action_at: Option<Instant>,
     progress: Option<TaskProgress>,
     step_override: Option<String>,
+    bubbles: phase2::MessageBubbleStore,
 }
 
 impl SessionState {
@@ -289,6 +324,7 @@ impl SessionState {
             last_action_at: None,
             progress: None,
             step_override: None,
+            bubbles: phase2::MessageBubbleStore::new(),
         }
     }
 
@@ -545,6 +581,19 @@ mod unix_impl {
         let state = Arc::new(Mutex::new(SessionState::new()));
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
+        // Keep hud-session's bubble store synchronized when the user clicks × or
+        // "Dismiss all" directly on the native macOS bubbles panel.
+        {
+            let state_for_dismiss = state.clone();
+            let rt_handle = tokio::runtime::Handle::current();
+            host.bind_bubble_dismiss(Arc::new(move |id| {
+                let state = state_for_dismiss.clone();
+                rt_handle.spawn(async move {
+                    state.lock().await.bubbles.dismiss(id.as_deref());
+                });
+            }));
+        }
+
         // Immediately show the quiet muted Ready HUD.
         {
             let text = state.lock().await.formatted_hud_text();
@@ -700,6 +749,48 @@ mod unix_impl {
                                 let status = state.lock().await.status(host.hud_window_ids());
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
+                            HudSessionRequest::SetWindowAttention { attention } => {
+                                host.set_window_attention(attention);
+                                let status = state.lock().await.status(host.hud_window_ids());
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::PushBubble { id, title, body, tone } => {
+                                let bubbles = {
+                                    let mut s = state.lock().await;
+                                    s.bubbles.push(id, title, body, tone);
+                                    s.bubbles.list()
+                                };
+                                host.sync_bubbles(&bubbles);
+                                let _ = write_response(
+                                    &mut stream,
+                                    &HudSessionResponse::Bubbles { bubbles },
+                                    None,
+                                )
+                                .await;
+                            }
+                            HudSessionRequest::DismissBubble { id } => {
+                                let bubbles = {
+                                    let mut s = state.lock().await;
+                                    s.bubbles.dismiss(id.as_deref());
+                                    s.bubbles.list()
+                                };
+                                host.sync_bubbles(&bubbles);
+                                let _ = write_response(
+                                    &mut stream,
+                                    &HudSessionResponse::Bubbles { bubbles },
+                                    None,
+                                )
+                                .await;
+                            }
+                            HudSessionRequest::ListBubbles => {
+                                let bubbles = state.lock().await.bubbles.list();
+                                let _ = write_response(
+                                    &mut stream,
+                                    &HudSessionResponse::Bubbles { bubbles },
+                                    None,
+                                )
+                                .await;
+                            }
                             HudSessionRequest::EmitCue { cue } => {
                                 host.emit_cue(cue);
                                 let status = state.lock().await.status(host.hud_window_ids());
@@ -794,6 +885,78 @@ mod unix_impl {
             }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_agent_note reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_window_attention_at(
+        path: &Path,
+        attention: Option<phase2::WindowAttention>,
+    ) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetWindowAttention { attention },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_window_attention reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn push_bubble_at(
+        path: &Path,
+        id: Option<String>,
+        title: Option<String>,
+        body: String,
+        tone: phase2::BubbleTone,
+    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::PushBubble {
+                id,
+                title,
+                body,
+                tone,
+            },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected push_bubble reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn dismiss_bubble_at(
+        path: &Path,
+        id: Option<String>,
+    ) -> io::Result<Vec<phase2::MessageBubble>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::DismissBubble { id },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected dismiss_bubble reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn list_bubbles_at(path: &Path) -> io::Result<Vec<phase2::MessageBubble>> {
+        match send_sync(
+            path,
+            &HudSessionRequest::ListBubbles,
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Bubbles { bubbles }, _) => Ok(bubbles),
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected list_bubbles reply: {other:?}"
             ))),
         }
     }
@@ -1079,6 +1242,45 @@ mod unix_impl {
             .is_some()
     }
 
+    pub fn notify_window_attention_default(attention: Option<phase2::WindowAttention>) -> bool {
+        if !is_socket_available() {
+            return false;
+        }
+        default_socket_path()
+            .ok()
+            .and_then(|p| set_window_attention_at(&p, attention).ok())
+            .is_some()
+    }
+
+    pub fn push_bubble_default(
+        id: Option<String>,
+        title: Option<String>,
+        body: String,
+        tone: phase2::BubbleTone,
+    ) -> Option<Vec<phase2::MessageBubble>> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        push_bubble_at(&path, id, title, body, tone).ok()
+    }
+
+    pub fn dismiss_bubble_default(id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        dismiss_bubble_at(&path, id).ok()
+    }
+
+    pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
+        if !is_socket_available() {
+            return None;
+        }
+        let path = default_socket_path().ok()?;
+        list_bubbles_at(&path).ok()
+    }
+
     pub fn notify_paused_default(paused: bool, reason: Option<String>) -> bool {
         if !is_socket_available() {
             return false;
@@ -1191,6 +1393,23 @@ mod fallback_impl {
     pub fn notify_agent_note_default(_note: Option<phase2::AgentNote>) -> bool {
         false
     }
+    pub fn notify_window_attention_default(_attention: Option<phase2::WindowAttention>) -> bool {
+        false
+    }
+    pub fn push_bubble_default(
+        _id: Option<String>,
+        _title: Option<String>,
+        _body: String,
+        _tone: phase2::BubbleTone,
+    ) -> Option<Vec<phase2::MessageBubble>> {
+        None
+    }
+    pub fn dismiss_bubble_default(_id: Option<String>) -> Option<Vec<phase2::MessageBubble>> {
+        None
+    }
+    pub fn list_bubbles_default() -> Option<Vec<phase2::MessageBubble>> {
+        None
+    }
     pub fn notify_paused_default(_paused: bool, _reason: Option<String>) -> bool {
         false
     }
@@ -1228,6 +1447,8 @@ mod tests {
         statuses: StdMutex<Vec<String>>,
         progress_updates: StdMutex<Vec<(bool, String, Option<(u16, u16)>)>>,
         notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
+        attentions: StdMutex<Vec<Option<phase2::WindowAttention>>>,
+        bubble_snapshots: StdMutex<Vec<Vec<phase2::MessageBubble>>>,
         cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
         stream_stopped: AtomicBool,
@@ -1241,6 +1462,8 @@ mod tests {
                 statuses: StdMutex::new(Vec::new()),
                 progress_updates: StdMutex::new(Vec::new()),
                 notes: StdMutex::new(Vec::new()),
+                attentions: StdMutex::new(Vec::new()),
+                bubble_snapshots: StdMutex::new(Vec::new()),
                 cues: StdMutex::new(Vec::new()),
                 dismissed: AtomicBool::new(false),
                 stream_stopped: AtomicBool::new(false),
@@ -1267,6 +1490,12 @@ mod tests {
         }
         fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
             self.notes.lock().unwrap().push(note);
+        }
+        fn set_window_attention(&self, attention: Option<phase2::WindowAttention>) {
+            self.attentions.lock().unwrap().push(attention);
+        }
+        fn sync_bubbles(&self, bubbles: &[phase2::MessageBubble]) {
+            self.bubble_snapshots.lock().unwrap().push(bubbles.to_vec());
         }
         fn emit_cue(&self, cue: HudSessionCue) {
             self.cues.lock().unwrap().push(cue);
@@ -1493,6 +1722,73 @@ mod tests {
             assert!(last.1.starts_with("Ready"), "done should show Ready: {last:?}");
             assert_eq!(last.2, None, "done should clear progress ring: {last:?}");
         }
+
+        assert!(revoke_at(&sock).expect("revoke"));
+        server.await.expect("server join").expect("server ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_attention_and_dismissible_bubbles_roundtrip_over_hud_session() {
+        let (dir, sock) = temp_sock("attention-bubbles");
+        let host = Arc::new(FakeHudHost::new());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), rx));
+
+        for _ in 0..40 {
+            if ping_at(&sock).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let attention = phase2::WindowAttention {
+            bounds: Rect {
+                x: 200,
+                y: 120,
+                width: 900,
+                height: 640,
+            },
+            app: Some("Mail".into()),
+            label: Some("Needs you in Mail".into()),
+        };
+        set_window_attention_at(&sock, Some(attention.clone())).expect("show attention");
+        set_window_attention_at(&sock, None).expect("clear attention");
+        {
+            let recorded = host.attentions.lock().unwrap();
+            assert_eq!(recorded.as_slice(), &[Some(attention), None]);
+        }
+
+        let b1 = push_bubble_at(
+            &sock,
+            Some("mail-1".into()),
+            Some("Mail".into()),
+            "Please confirm the sign-in dialog.".into(),
+            phase2::BubbleTone::Attention,
+        )
+        .expect("push bubble 1");
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].id, "mail-1");
+
+        let b2 = push_bubble_at(
+            &sock,
+            None,
+            Some("Tuile".into()),
+            "Checked TLE-4586: Hand off is in composer.".into(),
+            phase2::BubbleTone::Info,
+        )
+        .expect("push bubble 2");
+        assert_eq!(b2.len(), 2);
+
+        let listed = list_bubbles_at(&sock).expect("list bubbles");
+        assert_eq!(listed.len(), 2);
+
+        let after_one = dismiss_bubble_at(&sock, Some("mail-1".into())).expect("dismiss one");
+        assert_eq!(after_one.len(), 1);
+        assert_eq!(after_one[0].title.as_deref(), Some("Tuile"));
+
+        let after_all = dismiss_bubble_at(&sock, None).expect("dismiss all");
+        assert!(after_all.is_empty());
 
         assert!(revoke_at(&sock).expect("revoke"));
         server.await.expect("server join").expect("server ok");

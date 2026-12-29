@@ -143,6 +143,7 @@ enum Command {
     #[allow(dead_code)]
     ForceRestore,
     SetAgentNote(Option<phase2::AgentNote>),
+    SetWindowAttention(Option<phase2::WindowAttention>),
     SetStatusOverride(Option<Arc<str>>),
     SetLiveStatus {
         active: bool,
@@ -178,6 +179,19 @@ pub fn publish_live_agent_note(note: Option<phase2::AgentNote>) {
         && let Some(tx) = weak_tx.upgrade()
     {
         let _ = tx.send((Command::SetAgentNote(note), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Publish or clear a live window-level "Needs you in this app" attention outline.
+pub fn publish_live_window_attention(attention: Option<phase2::WindowAttention>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetWindowAttention(attention), Box::new(|_| {})));
         if let Some(wake) = wake {
             wake();
         }
@@ -724,9 +738,11 @@ struct Hud<S> {
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
     live_agent_note: Option<phase2::AgentNote>,
+    live_window_attention: Option<phase2::WindowAttention>,
     live_status_override: Option<Arc<str>>,
     live_progress: Option<(u16, u16)>,
     canvas_agent_note: Option<phase2::AgentNote>,
+    canvas_window_attention: Option<phase2::WindowAttention>,
     canvas_pause_annotate: phase2::PauseAnnotateSession,
     canvas_active_border: Option<bool>,
     replay_visible: bool,
@@ -811,9 +827,11 @@ impl<S: Surfaces> Hud<S> {
             passive: None,
             canvas_presentation: HudPresentation::None,
             live_agent_note: None,
+            live_window_attention: None,
             live_status_override: None,
             live_progress: None,
             canvas_agent_note: None,
+            canvas_window_attention: None,
             canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
             canvas_active_border: None,
             replay_visible: false,
@@ -1187,6 +1205,14 @@ impl<S: Surfaces> Hud<S> {
                 };
                 self.present(scene, false)
             }
+            Command::SetWindowAttention(attention) => {
+                self.live_window_attention = attention;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
             Command::SetStatusOverride(status) => {
                 self.live_status_override = status;
                 self.live_progress = None;
@@ -1266,6 +1292,7 @@ impl<S: Surfaces> Hud<S> {
                 self.live_status_override = None;
                 self.live_progress = None;
                 self.live_agent_note = None;
+                self.live_window_attention = None;
                 self.scene = None;
                 self.set_mapped(false)
             }
@@ -1670,6 +1697,7 @@ impl<S: Surfaces> Hud<S> {
                     .or(self.live_agent_note.as_ref())
                     .cloned()
             || self.canvas_pause_annotate != self.context.pause_annotate
+            || self.canvas_window_attention != self.live_window_attention
             || self.canvas_active_border != active_border
             || self
                 .layout
@@ -1693,6 +1721,10 @@ impl<S: Surfaces> Hud<S> {
             if let Some(paused) = active_border {
                 self.renderer
                     .render_active_control_border(&mut pixels, workspace, layout.scale, paused);
+            }
+            if let Some(attention) = &self.live_window_attention {
+                self.renderer
+                    .render_window_attention(&mut pixels, attention, workspace, layout.scale);
             }
             if self.context.pause_annotate.is_active() {
                 self.renderer.render_pause_annotate(
@@ -1731,6 +1763,7 @@ impl<S: Surfaces> Hud<S> {
             self.canvas = Some(Canvas::new(base));
             self.canvas_presentation = self.context.presentation.clone();
             self.canvas_agent_note = effective_note;
+            self.canvas_window_attention = self.live_window_attention.clone();
             self.canvas_pause_annotate = self.context.pause_annotate.clone();
             self.canvas_active_border = active_border;
         }

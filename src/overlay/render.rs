@@ -1744,6 +1744,76 @@ impl Renderer {
         }
     }
 
+    /// Render a window-level attention outline ("Needs you in <app>") around a
+    /// specific window's live bounds, with a crisp top-edge badge. Click-through
+    /// and capture-excluded.
+    pub(crate) fn render_window_attention(
+        &mut self,
+        pixels: &mut Pixmap,
+        attention: &phase2::WindowAttention,
+        workspace: Rect,
+        scale: f32,
+    ) {
+        let Some(clipped) = layout::intersection(attention.bounds, workspace) else {
+            return;
+        };
+        if clipped.width < 12 || clipped.height < 12 {
+            return;
+        }
+        let s = scale.clamp(0.5, 3.0);
+        let local = Rect {
+            x: clipped.x - workspace.x,
+            y: clipped.y - workspace.y,
+            width: clipped.width,
+            height: clipped.height,
+        };
+        let glow_inset = (2.0 * s).round().max(1.0) as u32;
+        if let Some(glow) = rounded(inset(local, glow_inset, glow_inset), 12.0 * s) {
+            stroke(pixels, &glow, alpha(ANNOTATE_AMBER, 0.30), 8.0 * s);
+        }
+        if let Some(edge) = rounded(inset(local, 1, 1), 12.0 * s) {
+            stroke(pixels, &edge, alpha(ANNOTATE_AMBER, 0.95), 3.0 * s);
+        }
+
+        let badge_label = format!("● {}", attention.badge_text());
+        let pad_x = (12.0 * s).round() as u32;
+        let badge_h = (28.0 * s).round() as u32;
+        let est_w = ((badge_label.chars().count() as f32) * 7.4 * s).round() as u32 + pad_x * 2;
+        let max_w = workspace.width.saturating_sub((24.0 * s).round() as u32).max(badge_h);
+        let badge_w = est_w.clamp((110.0 * s).round() as u32, max_w);
+        let ideal_x = local.x + (local.width as i32 - badge_w as i32) / 2;
+        let max_x = (workspace.width as i32 - badge_w as i32 - (8.0 * s).round() as i32).max(8);
+        let badge_x = ideal_x.clamp((8.0 * s).round() as i32, max_x);
+        let ideal_y = local.y - (badge_h as i32 / 2);
+        let min_y = (8.0 * s).round() as i32;
+        let max_y = (workspace.height as i32 - badge_h as i32 - min_y).max(min_y);
+        let badge_y = ideal_y.clamp(min_y, max_y);
+        let badge = Rect {
+            x: badge_x,
+            y: badge_y,
+            width: badge_w,
+            height: badge_h,
+        };
+        if let Some(path) = rounded(badge, (badge_h as f32) * 0.5) {
+            fill(pixels, &path, NOTE_BG);
+            stroke(pixels, &path, alpha(ANNOTATE_AMBER, 0.95), 1.5 * s);
+        }
+        let text_rect = Rect {
+            x: badge.x + pad_x as i32,
+            y: badge.y + (5.0 * s).round() as i32,
+            width: badge.width.saturating_sub(pad_x * 2),
+            height: badge.height.saturating_sub((10.0 * s).round() as u32),
+        };
+        self.text(
+            pixels,
+            text_rect,
+            &badge_label,
+            ANNOTATE_AMBER,
+            (12.0 * s, Weight::SEMIBOLD, Align::Center),
+            false,
+        );
+    }
+
     /// Render the Phase 2 Pause & Annotate overlay (warm-amber screen-edge border,
     /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
     pub(crate) fn render_pause_annotate(
@@ -2357,5 +2427,41 @@ mod tests {
             .expect("pill renders custom idle status");
         assert_eq!(pixmap.width(), layout.bounds.width);
         assert_eq!(pixmap.height(), layout.bounds.height);
+    }
+
+    #[test]
+    fn window_attention_draws_target_perimeter_without_full_screen_edge() {
+        let mut renderer = Renderer::new();
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let mut pixels = raster(workspace).expect("workspace pixmap");
+        let attention = phase2::WindowAttention {
+            bounds: Rect {
+                x: 150,
+                y: 120,
+                width: 400,
+                height: 300,
+            },
+            app: Some("Mail".into()),
+            label: Some("Needs you in Mail".into()),
+        };
+        renderer.render_window_attention(&mut pixels, &attention, workspace, 1.0);
+
+        let alpha_at = |x: u32, y: u32| -> u8 {
+            let idx = ((y * workspace.width + x) * 4 + 3) as usize;
+            pixels.data()[idx]
+        };
+        // Outer display corners must stay transparent (window-level, NOT full-screen edge).
+        assert_eq!(alpha_at(2, 2), 0);
+        assert_eq!(alpha_at(797, 597), 0);
+        // Target window left and bottom edges must be painted.
+        assert!(alpha_at(151, 270) > 120, "left window edge should be drawn");
+        assert!(alpha_at(350, 418) > 120, "bottom window edge should be drawn");
+        // Top-edge badge centered at x=350, y=120 must be painted.
+        assert!(alpha_at(350, 120) > 120, "top-edge badge should be drawn");
     }
 }

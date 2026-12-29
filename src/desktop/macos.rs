@@ -23,7 +23,8 @@ pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{
     capture_capabilities, capture_for_hud_session, clear_resident_hud_canvas,
-    current_hud_window_ids, screens, set_resident_hud_canvas, stop_resident_stream,
+    current_hud_window_ids, find_window_bounds_by_app, screens, set_resident_hud_canvas,
+    stop_resident_stream,
 };
 
 #[derive(Clone, Copy)]

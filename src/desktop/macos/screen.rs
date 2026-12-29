@@ -1155,6 +1155,61 @@ pub(super) fn active_window(
     front_window(screens, apps, None, true)
 }
 
+/// Find the frontmost visible standard (`layer == 0`) window matching `app_query`
+/// (exact case-insensitive owner name first, then substring match) and return
+/// `(owner_name, backing_pixel_bounds)`. Used by window-level attention outlines.
+pub(crate) fn find_window_bounds_by_app(app_query: &str) -> Option<(String, Rect)> {
+    let needle = app_query.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let displays = screens().ok()?;
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let mut partial_match: Option<(String, Rect)> = None;
+    let needle_lower = needle.to_ascii_lowercase();
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer = value(window::kCGWindowLayer.cast());
+            if layer.is_null() || msg!(layer, c"intValue", i32) != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            if pid <= 0 || is_resident_hud_pid(pid) || pid as u32 == std::process::id() {
+                continue;
+            }
+            let owner_ptr = msg!(value(window::kCGWindowOwnerName.cast()), c"UTF8String", *const c_char);
+            if owner_ptr.is_null() {
+                continue;
+            }
+            let owner = CStr::from_ptr(owner_ptr).to_string_lossy().into_owned();
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            if rect.size.width < 20.0 || rect.size.height < 20.0 {
+                continue;
+            }
+            let Some(bounds) = pixel_bounds(&displays, rect) else {
+                continue;
+            };
+            if bounds.width < 20 || bounds.height < 20 {
+                continue;
+            }
+            if owner.eq_ignore_ascii_case(needle) {
+                return Some((owner, bounds));
+            }
+            if partial_match.is_none() && owner.to_ascii_lowercase().contains(&needle_lower) {
+                partial_match = Some((owner, bounds));
+            }
+        }
+    }
+    partial_match
+}
+
 /// Auth, security, and lock-screen system UI bundles that must never be treated as
 /// interactive elevated launchers in `front_window`.
 const ELEVATED_SECURITY_BUNDLES: &[&str] = &[

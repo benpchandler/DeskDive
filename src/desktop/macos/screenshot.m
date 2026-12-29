@@ -24,6 +24,7 @@ typedef struct {
 extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
 extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
 extern uint32_t deskdive_teleprompter_active_window_id(void);
+extern uint32_t deskdive_bubbles_active_window_id(void);
 extern bool dd_hud_filter_current(DDFilterKey key);
 
 @interface DDFilterEntry : NSObject {
@@ -207,15 +208,20 @@ bool dd_has_screenshots(void) {
 NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
                                              DDFilterKey *key, size_t count) {
     uint32_t teleprompter_id = deskdive_teleprompter_active_window_id();
-    if (!count && !teleprompter_id) return @[];
+    uint32_t bubbles_id = deskdive_bubbles_active_window_id();
+    if (!count && !teleprompter_id && !bubbles_id) return @[];
 
     SCWindow *found[3] = {nil};
     SCWindow *teleprompter_window = nil;
+    SCWindow *bubbles_window = nil;
     size_t remaining = count;
     for (SCWindow *window in content.windows) {
         uint32_t id = window.windowID;
         if (teleprompter_id && !teleprompter_window && id == teleprompter_id) {
             teleprompter_window = window;
+        }
+        if (bubbles_id && !bubbles_window && id == bubbles_id) {
+            bubbles_window = window;
         }
         for (size_t i = 0; i < count; ++i) {
             if (!found[i] && key->ids[i] == id) {
@@ -223,10 +229,10 @@ NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
                 --remaining;
             }
         }
-        if (!remaining && (!teleprompter_id || teleprompter_window)) break;
+        if (!remaining && (!teleprompter_id || teleprompter_window) && (!bubbles_id || bubbles_window)) break;
     }
 
-    NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:count - remaining + 1];
+    NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:count - remaining + 2];
     for (size_t i = 0; i < count; ++i) {
         if (found[i]) {
             [matches addObject:found[i]];
@@ -238,6 +244,9 @@ NSArray<SCWindow *> *dd_match_exclusions(SCShareableContent *content,
     }
     if (teleprompter_window) {
         [matches addObject:teleprompter_window];
+    }
+    if (bubbles_window) {
+        [matches addObject:bubbles_window];
     }
     return matches;
 }

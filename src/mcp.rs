@@ -705,7 +705,7 @@ fn tools() -> Value {
                 "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
         }});
     json!([
-        {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
+        {"name":"desktop_observe","description":"Capture a HUD-free JPEG or fast accessibility (AX) tree. For ~80ms UI lookups without images, pass include_image=false. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "include_image":{"type":"boolean","default":true},
@@ -714,7 +714,7 @@ fn tools() -> Value {
                 "roi":rect,
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
             }}},
-        {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
+        {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Prefer Spotlight (Cmd+Space) and standard macOS shortcuts (Cmd+T, Cmd+N, Cmd+L, Cmd+W, Cmd+A, Tab, Return) batched in update.block (up to 6 steps) with post_action='client_managed' and return_observation=true over slow single-step clicking. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{
                 "envelope":envelope,"action":action,"update":update,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
@@ -739,6 +739,21 @@ fn tools() -> Value {
                 "speed":{"type":"number","minimum":0.5,"maximum":2.5},
                 "font_size_pt":{"type":"number","minimum":12.0,"maximum":28.0}
             },"required":["action"],"additionalProperties":false}},
+        {"name":"overlay_window_attention","description":"Highlight a specific app window with an amber 'Needs you in this app' outline and badge (click-through and capture-excluded). Supply app name (auto-resolves live window bounds on macOS) and/or explicit bounds, or action='clear' to remove it.","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["show","clear"],"default":"show"},
+                "app":{"type":"string","description":"Application name whose frontmost window should be outlined (e.g. 'Mail', 'Safari', 'Tuile')."},
+                "label":{"type":"string","description":"Short badge label perched on the top edge (defaults to 'Needs you in <app>')."},
+                "bounds":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}
+            },"additionalProperties":false}},
+        {"name":"overlay_bubble","description":"Pop up one or more dismissible on-screen message bubbles front-and-center (capture-excluded, non-activating, clickable × to dismiss without switching windows). Supports stacking multiple bubbles, updating by id, dismissing one by id, clearing all, or listing active bubbles.","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["push","dismiss","clear","list"],"default":"push"},
+                "id":{"type":"string","description":"Optional stable bubble ID (replaces existing bubble with same id on push, or targets one bubble on dismiss)."},
+                "title":{"type":"string","description":"Optional short header (e.g. 'Mail' or 'Tuile')."},
+                "body":{"type":"string","description":"Message text to display in the bubble (required for action='push')."},
+                "tone":{"type":"string","enum":["info","attention","urgent"],"default":"info"}
+            },"additionalProperties":false}},
         {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
             "type":"object","properties":{
                 "step":{"type":"string","description":"Short plain-English description of what you are doing right now (e.g. 'Opening Tuile in Spotlight')."},
@@ -761,6 +776,8 @@ static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::phase2::AgentN
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::AgentNoteStore::new()));
 static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::phase2::TeleprompterState>> =
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::TeleprompterState::new()));
+static MCP_BUBBLES: std::sync::LazyLock<Mutex<crate::overlay::phase2::MessageBubbleStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::MessageBubbleStore::new()));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -909,6 +926,177 @@ fn handle_mcp_teleprompter(args: Value) -> Result<Value, Value> {
     }
     crate::overlay::sync_teleprompter_panel(&tp);
     Ok(tool_result(json!({ "teleprompter": &*tp }), false))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpWindowAttentionArgs {
+    #[serde(default = "default_show_action")]
+    action: String,
+    app: Option<String>,
+    label: Option<String>,
+    bounds: Option<Rect>,
+}
+
+fn default_show_action() -> String {
+    "show".into()
+}
+
+fn handle_mcp_window_attention(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+    let req: McpWindowAttentionArgs = params(args)?;
+    let attention = match req.action.as_str() {
+        "clear" => None,
+        "show" => {
+            let (resolved_app, bounds) = match (req.bounds, req.app.as_deref()) {
+                (Some(b), app) => (app.map(str::to_owned), b),
+                (None, Some(app_query)) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::desktop::macos::find_window_bounds_by_app(app_query)
+                            .map(|(app, b)| (Some(app), b))
+                            .ok_or_else(|| {
+                                error(
+                                    -32000,
+                                    format!("No visible window found for app '{app_query}'"),
+                                )
+                            })?
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = app_query;
+                        return Err(error(
+                            -32602,
+                            "Explicit bounds are required for overlay_window_attention on this OS",
+                        ));
+                    }
+                }
+                (None, None) => {
+                    return Err(error(
+                        -32602,
+                        "Provide app or bounds when action is 'show'",
+                    ));
+                }
+            };
+            Some(crate::overlay::phase2::WindowAttention {
+                bounds,
+                app: resolved_app,
+                label: req.label,
+            })
+        }
+        _ => return Err(error(-32602, "Invalid overlay_window_attention action")),
+    };
+    if use_hud_session {
+        let _ = crate::hud_session::ensure_running();
+    }
+    let delivered = if use_hud_session {
+        crate::hud_session::notify_window_attention_default(attention.clone())
+    } else {
+        false
+    };
+    if !delivered {
+        crate::overlay::publish_live_window_attention(attention.clone());
+    }
+    Ok(tool_result(
+        json!({
+            "active_attention": attention,
+            "hud_session": delivered,
+        }),
+        false,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpBubbleArgs {
+    #[serde(default = "default_push_action")]
+    action: String,
+    id: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    tone: crate::overlay::phase2::BubbleTone,
+}
+
+fn default_push_action() -> String {
+    "push".into()
+}
+
+fn handle_mcp_bubble(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+    let req: McpBubbleArgs = params(args)?;
+    if use_hud_session {
+        let _ = crate::hud_session::ensure_running();
+    }
+    let (bubbles, hud_session) = match req.action.as_str() {
+        "push" => {
+            let body = req.body.unwrap_or_default();
+            if body.trim().is_empty() {
+                return Err(error(-32602, "Missing body for overlay_bubble push"));
+            }
+            if use_hud_session
+                && let Some(list) = crate::hud_session::push_bubble_default(
+                    req.id.clone(),
+                    req.title.clone(),
+                    body.clone(),
+                    req.tone,
+                )
+            {
+                (list, true)
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store.push(req.id, req.title, body, req.tone);
+                let list = store.list();
+                if use_hud_session {
+                    crate::overlay::sync_live_bubbles(&list);
+                }
+                (list, false)
+            }
+        }
+        "dismiss" => {
+            if use_hud_session
+                && let Some(list) = crate::hud_session::dismiss_bubble_default(req.id.clone())
+            {
+                (list, true)
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store.dismiss(req.id.as_deref());
+                let list = store.list();
+                if use_hud_session {
+                    crate::overlay::sync_live_bubbles(&list);
+                }
+                (list, false)
+            }
+        }
+        "clear" => {
+            if use_hud_session && let Some(list) = crate::hud_session::dismiss_bubble_default(None)
+            {
+                (list, true)
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store.dismiss(None);
+                let list = store.list();
+                if use_hud_session {
+                    crate::overlay::sync_live_bubbles(&list);
+                }
+                (list, false)
+            }
+        }
+        "list" => {
+            if use_hud_session && let Some(list) = crate::hud_session::list_bubbles_default() {
+                (list, true)
+            } else {
+                (MCP_BUBBLES.lock().unwrap().list(), false)
+            }
+        }
+        _ => return Err(error(-32602, "Invalid overlay_bubble action")),
+    };
+    Ok(tool_result(
+        json!({
+            "bubbles": bubbles,
+            "count": bubbles.len(),
+            "hud_session": hud_session,
+        }),
+        false,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1250,6 +1438,8 @@ impl Dispatcher<'_> {
             "overlay_annotate" => self.annotate(params(args)?).await,
             "overlay_agent_note" => handle_mcp_agent_note(args),
             "overlay_teleprompter" => handle_mcp_teleprompter(args),
+            "overlay_window_attention" => handle_mcp_window_attention(args, self.use_hud_session),
+            "overlay_bubble" => handle_mcp_bubble(args, self.use_hud_session),
             "hud_progress" => handle_mcp_hud_progress(args, self.use_hud_session),
             _ => Err(error(-32602, "Unknown tool")),
         }

@@ -35,7 +35,8 @@ pub use macos::run_with_appkit;
 pub use native::NativeOverlay as X11Overlay;
 pub use native::{
     NativeOverlay, dismiss_live_hud, emit_live_hud_cue, ensure_live_hud_visible,
-    publish_live_agent_note, set_live_hud_activity, set_live_hud_paused, set_live_hud_status,
+    publish_live_agent_note, publish_live_window_attention, set_live_hud_activity,
+    set_live_hud_paused, set_live_hud_status,
 };
 pub use panel::PanelAction;
 pub use render::RenderedScene;
@@ -1055,6 +1056,76 @@ pub fn sync_teleprompter_panel(state: &phase2::TeleprompterState) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = state;
+    }
+}
+
+#[cfg(target_os = "macos")]
+static BUBBLE_DISMISS_HANDLER: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_bubble_dismiss(id_utf8: *const std::ffi::c_char) {
+    let id = if id_utf8.is_null() {
+        None
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(id_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        (!s.is_empty()).then_some(s)
+    };
+    if let Ok(guard) = BUBBLE_DISMISS_HANDLER.lock()
+        && let Some(cb) = guard.as_ref().cloned()
+    {
+        drop(guard);
+        cb(id);
+    }
+}
+
+/// Register a callback invoked whenever the user clicks `×` or `Dismiss all` on the
+/// native floating macOS message bubbles panel.
+pub fn set_bubble_dismiss_handler(cb: impl Fn(Option<String>) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_bubbles_set_dismiss_cb(
+                cb: Option<extern "C" fn(*const std::ffi::c_char)>,
+            );
+        }
+        if let Ok(mut guard) = BUBBLE_DISMISS_HANDLER.lock() {
+            *guard = Some(std::sync::Arc::new(cb));
+        }
+        unsafe { deskdive_bubbles_set_dismiss_cb(Some(on_native_bubble_dismiss)) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cb;
+    }
+}
+
+/// Sync the live native floating stack of dismissible message bubbles on macOS
+/// (capture-excluded, non-activating NSPanel).
+pub fn sync_live_bubbles(bubbles: &[phase2::MessageBubble]) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn deskdive_bubbles_sync(bubbles_json_utf8: *const std::ffi::c_char);
+            fn deskdive_bubbles_hide();
+        }
+        if bubbles.is_empty() {
+            unsafe { deskdive_bubbles_hide() };
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(bubbles)
+            && let Ok(cstr) = CString::new(json)
+        {
+            unsafe { deskdive_bubbles_sync(cstr.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bubbles;
     }
 }
 
