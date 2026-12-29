@@ -145,7 +145,12 @@ impl SemanticProvider for Ax {
             let displays = screens()?;
             let (window, root) = accessibility::root(&displays, !apps.is_empty())
                 .map_err(|_| DesktopError::Unavailable("AX focused window unavailable".into()))?;
-            limits.timeout = limits.timeout.saturating_sub(started.elapsed());
+            let remaining = limits.timeout.saturating_sub(started.elapsed());
+            // Leave headroom before the coordinator's hard timeout so traversal
+            // returns partial nodes cleanly instead of aborting with "timed out".
+            limits.timeout = remaining
+                .saturating_sub(Duration::from_millis(120))
+                .max(Duration::from_millis(80));
             let builder =
                 SnapshotBuilder::new(binding, topology_revision, window, &apps, limits, origin)?;
             let snapshot = traverse(builder, root);
@@ -184,12 +189,58 @@ fn is_structural_wrapper_role(role: &str) -> bool {
     )
 }
 
+fn role_needs_subrole_check(role: &str) -> bool {
+    !matches!(
+        role,
+        "AXWindow"
+            | "AXGroup"
+            | "AXGenericContainer"
+            | "AXScrollArea"
+            | "AXSplitGroup"
+            | "AXWebArea"
+            | "AXLayoutArea"
+            | "AXList"
+            | "AXOutline"
+            | "AXRow"
+            | "AXCell"
+            | "AXToolbar"
+            | "AXSection"
+            | "AXStaticText"
+            | "AXButton"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXMenuItem"
+            | "AXTab"
+            | "AXImage"
+            | "AXHeading"
+    )
+}
+
+fn role_uses_description_label(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXPopUpButton"
+            | "AXMenuItem"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXLink"
+            | "AXTab"
+            | "AXTextField"
+            | "AXTextArea"
+            | "AXSearchField"
+            | "AXComboBox"
+    )
+}
+
 fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
     use ProtectedEntryReason::{SecureField, Unsupported};
     // Queue carries (nearest_kept_parent_id, dom_depth, element) so unnamed
     // Electron/WebView wrapper divs can be pruned without losing interactive descendants.
     let mut queue = VecDeque::from([(None, 0usize, root)]);
-    let max_visits = tree.limits.nodes.saturating_mul(10).max(256);
+    let max_visits = tree.limits.nodes.saturating_mul(4).clamp(128, 600);
     let mut visits = 0usize;
     while let Some((parent, dom_depth, element)) = queue.pop_front() {
         if !tree.can_continue() {
@@ -211,7 +262,11 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
         if !tree.can_continue() {
             break;
         }
-        let subrole = element.string(c"AXSubrole");
+        let subrole = if role_needs_subrole_check(&role) {
+            element.string(c"AXSubrole")
+        } else {
+            Ok(None)
+        };
         let state = match protected::check_roles(
             Some(&role),
             subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
@@ -239,7 +294,7 @@ fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
             };
             if title.is_some() {
                 title
-            } else if tree.can_continue() {
+            } else if role_uses_description_label(&role) && tree.can_continue() {
                 // Electron/WebKit icon buttons (e.g. "···", "Go to") expose aria-label via AXDescription.
                 match element.string(c"AXDescription") {
                     Ok(desc) => desc.filter(|s| !s.trim().is_empty()),

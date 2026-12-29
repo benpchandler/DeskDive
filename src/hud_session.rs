@@ -858,7 +858,7 @@ mod unix_impl {
                 bounds,
                 target_size,
             },
-            Duration::from_millis(1500),
+            Duration::from_millis(2200),
         )
         .ok()?;
         match (resp, payload) {
@@ -926,6 +926,43 @@ mod unix_impl {
         Ok(())
     }
 
+    /// Stage a dedicated copy of the binary for `hud-session` so macOS `replayd`
+    /// (`uniqueClientIdentifierWithPID: using identifier from executablePath`)
+    /// never collides with `deskdive mcp` or CLI processes and drops XPC connections.
+    fn hud_session_executable(exe: &Path, socket_path: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(dir) = socket_path.parent() {
+                let staged = dir.join("deskdive-hud");
+                let needs_copy = match (std::fs::metadata(exe), std::fs::metadata(&staged)) {
+                    (Ok(src), Ok(dst)) => {
+                        let newer = match (src.modified(), dst.modified()) {
+                            (Ok(sm), Ok(dm)) => sm > dm,
+                            _ => true,
+                        };
+                        src.len() != dst.len() || newer
+                    }
+                    (Ok(_), Err(_)) => true,
+                    _ => false,
+                };
+                if !needs_copy {
+                    return staged;
+                }
+                let _ = ensure_parent_dir(&staged);
+                let tmp = dir.join(format!("deskdive-hud.tmp.{}", std::process::id()));
+                if std::fs::copy(exe, &tmp).is_ok() {
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+                    if std::fs::rename(&tmp, &staged).is_ok() {
+                        return staged;
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+        let _ = socket_path;
+        exe.to_path_buf()
+    }
+
     pub fn ensure_running() -> Option<HudSessionStatus> {
         if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
             return None;
@@ -946,7 +983,8 @@ mod unix_impl {
             return None;
         }
         let exe = std::env::current_exe().ok()?;
-        let mut cmd = std::process::Command::new(exe);
+        let hud_exe = hud_session_executable(&exe, &path);
+        let mut cmd = std::process::Command::new(hud_exe);
         if let Some(pin) = crate::control::pin::active() {
             let pids = pin
                 .procs()
@@ -998,7 +1036,10 @@ mod unix_impl {
         }
         let path = default_socket_path().ok()?;
         if !path.exists() {
-            return None;
+            if cfg!(test) {
+                return None;
+            }
+            ensure_running()?;
         }
         capture_at(&path, display_id, bounds, target_size)
     }

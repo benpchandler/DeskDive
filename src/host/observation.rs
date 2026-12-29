@@ -78,7 +78,7 @@ struct SessionProvider {
 #[cfg(windows)]
 const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(not(windows))]
-const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = crate::subprocess::STATELESS_TIMEOUT;
+const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(900);
 
 pub(crate) struct SemanticSource {
     pub client: ClientId,
@@ -95,9 +95,9 @@ impl SemanticSource {
                 self.access.topology_revision,
                 &self.access.excluded_apps,
                 SnapshotLimits {
-                    nodes: 160,
+                    nodes: 100,
                     depth: 28,
-                    string_bytes: 12 * 1024,
+                    string_bytes: 8 * 1024,
                     timeout: SEMANTIC_SNAPSHOT_TIMEOUT,
                 },
             )

@@ -383,30 +383,23 @@ fn capture_displays_with_recovery(
     target_size: Option<(u32, u32)>,
     excluded: [u32; 3],
     generation: u64,
+    use_stream: bool,
     check_access: impl Fn() -> Result<(), DesktopError>,
 ) -> Result<RgbaImage, DesktopError> {
-    match capture_displays(screens, bounds, target_size, excluded, generation) {
+    match capture_displays(screens, bounds, target_size, excluded, generation, use_stream) {
         Ok(frame) => Ok(frame),
         Err(err) => {
             check_access()?;
             if !is_sck_timeout(&err) {
                 return Err(err);
             }
-            // Stop any conflicting resident SCStream and retry one-shot SCK once cleanly.
+            // Stop any conflicting resident SCStream and fall back cleanly without restarting it.
             unsafe { dd_stream_stop() };
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            match capture_displays(screens, bounds, target_size, excluded, generation) {
-                Ok(frame) => Ok(frame),
-                Err(retry_err) => {
-                    check_access()?;
-                    if is_sck_timeout(&retry_err)
-                        && let Ok(fb) = screencapture_cli_fallback(screens, bounds, target_size)
-                    {
-                        return Ok(fb);
-                    }
-                    Err(retry_err)
-                }
+            if let Ok(fb) = screencapture_cli_fallback(screens, bounds, target_size) {
+                return Ok(fb);
             }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            capture_displays(screens, bounds, target_size, excluded, generation, false)
         }
     }
 }
@@ -423,12 +416,14 @@ fn capture_inner(
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
+    // One-shot capture inside MCP/CLI processes avoids competing with hud-session's SCStream.
     let frame = capture_displays_with_recovery(
         screens,
         bounds,
         target_size,
         excluded,
         generation,
+        false,
         check_access,
     )?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
@@ -471,8 +466,9 @@ pub(crate) fn capture_for_hud_session(
             let mut buf = vec![0u8; byte_len];
             let mut captured = None;
             // First try is immediate when warm; if cold-starting or resizing (rc == 1),
-            // wait briefly for the first SCStream frame so we don't collide with one-shot SCK.
-            for attempt in 0..10 {
+            // wait up to ~625ms for the first SCStream frame so we warm the stream once
+            // instead of tearing it down and colliding with one-shot SCK.
+            for attempt in 0..25 {
                 let rc = unsafe {
                     dd_stream_try_capture(
                         single.id,
@@ -495,7 +491,7 @@ pub(crate) fn capture_for_hud_session(
                 if rc < 0 {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(35));
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
             captured
         } else {
@@ -504,7 +500,7 @@ pub(crate) fn capture_for_hud_session(
         match fast {
             Some(img) => img,
             None => {
-                // Stop any in-flight stream before falling back to one-shot SCK to avoid contention.
+                // Stop any in-flight stream and fall back to one-shot SCK without restarting it.
                 unsafe { dd_stream_stop() };
                 capture_displays_with_recovery(
                     &displays,
@@ -512,6 +508,7 @@ pub(crate) fn capture_for_hud_session(
                     target_size,
                     excluded,
                     generation,
+                    false,
                     check_access,
                 )?
             }
@@ -531,13 +528,14 @@ fn capture_displays(
     target_size: Option<(u32, u32)>,
     excluded: [u32; 3],
     generation: u64,
+    use_stream: bool,
 ) -> Result<RgbaImage, DesktopError> {
     let selected = screens
         .iter()
         .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
     if unsafe { dd_has_screenshots() } {
         // Fast path: resident SCStream latest-frame buffer for single-display capture.
-        {
+        if use_stream {
             let mut iter = selected.clone();
             if let (Some(single), None) = (iter.next(), iter.next())
                 && single.pixels == bounds
