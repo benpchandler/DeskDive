@@ -3617,3 +3617,53 @@ async fn live_hud_session_cues_render_target_trail_and_click_ripple_while_ready(
     hud.poll().unwrap();
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
+
+#[test]
+fn live_hud_progress_ring_renders_distinct_orb_and_clears_when_done() {
+    let mut hud = live_hud();
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("2/4 · Opening Tuile…")),
+        progress: None,
+    })
+    .unwrap();
+    let without_ring = hud.pill.clone().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().progress, None);
+
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("2/4 · Opening Tuile…")),
+        progress: Some((2, 4)),
+    })
+    .unwrap();
+    let with_ring = hud.pill.clone().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().progress, Some((2, 4)));
+    assert_eq!(without_ring.width(), with_ring.width());
+    assert_ne!(
+        without_ring.data(),
+        with_ring.data(),
+        "progress ring must change orb pixels"
+    );
+
+    hud.request(Command::SetLivePaused {
+        paused: true,
+        status: Some(Arc::from("2/4 · Paused · You have control")),
+        progress: Some((2, 4)),
+    })
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Paused);
+    assert_eq!(hud.layout.as_ref().unwrap().progress, Some((2, 4)));
+
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Ready);
+    assert_eq!(hud.layout.as_ref().unwrap().progress, None);
+    assert!(
+        hud.layout.as_ref().unwrap().stop.is_none(),
+        "quiet Ready pill should hide Stop button"
+    );
+}

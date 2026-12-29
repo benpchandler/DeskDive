@@ -22,6 +22,25 @@ pub const DISABLE_HUD_SESSION_ENV: &str = "DESKDIVE_DISABLE_HUD_SESSION";
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskProgress {
+    pub current: u16,
+    pub total: u16,
+}
+
+impl TaskProgress {
+    pub fn normalized(self) -> Option<Self> {
+        (self.total > 0).then_some(Self {
+            current: self.current.min(self.total),
+            total: self.total,
+        })
+    }
+
+    pub fn as_tuple(self) -> (u16, u16) {
+        (self.current, self.total)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSessionStatus {
     pub pid: u32,
@@ -33,6 +52,10 @@ pub struct HudSessionStatus {
     pub hud_window_ids: [u32; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<crate::control::pin::PinSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TaskProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +125,12 @@ pub enum HudSessionRequest {
         paused: bool,
         reason: Option<String>,
     },
+    SetProgress {
+        step: Option<String>,
+        progress: Option<TaskProgress>,
+        #[serde(default)]
+        done: bool,
+    },
     EmitCue {
         cue: HudSessionCue,
     },
@@ -148,8 +177,8 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
 /// Host abstraction so `hud-session` server logic can be thoroughly unit-tested
 /// without touching AppKit or ScreenCaptureKit.
 pub trait HudSessionHost: Send + Sync + 'static {
-    fn show_status(&self, active: bool, text: String);
-    fn set_paused(&self, paused: bool, text: String);
+    fn show_status(&self, active: bool, text: String, progress: Option<(u16, u16)>);
+    fn set_paused(&self, paused: bool, text: String, progress: Option<(u16, u16)>);
     fn set_agent_note(&self, note: Option<phase2::AgentNote>);
     fn emit_cue(&self, cue: HudSessionCue);
     fn dismiss(&self);
@@ -167,12 +196,12 @@ pub trait HudSessionHost: Send + Sync + 'static {
 pub struct NativeHudSessionHost;
 
 impl HudSessionHost for NativeHudSessionHost {
-    fn show_status(&self, active: bool, text: String) {
-        crate::overlay::set_live_hud_activity(active, Some(text));
+    fn show_status(&self, active: bool, text: String, progress: Option<(u16, u16)>) {
+        crate::overlay::set_live_hud_activity(active, Some(text), progress);
     }
 
-    fn set_paused(&self, paused: bool, text: String) {
-        crate::overlay::set_live_hud_paused(paused, Some(text));
+    fn set_paused(&self, paused: bool, text: String, progress: Option<(u16, u16)>) {
+        crate::overlay::set_live_hud_paused(paused, Some(text), progress);
     }
 
     fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
@@ -225,6 +254,9 @@ impl HudSessionHost for NativeHudSessionHost {
 /// Keep the pill in Emerald "Working…" briefly between consecutive tool calls
 /// while the agent is reading a screenshot and planning the next step.
 const ACTIVE_HOLD_WINDOW: Duration = Duration::from_secs(10);
+/// Keep an explicit `hud_progress` step active while the agent thinks or inspects
+/// results before automatically settling back to quiet `Ready`.
+const PROGRESS_HOLD_WINDOW: Duration = Duration::from_secs(25);
 
 struct SessionState {
     armed: bool,
@@ -235,6 +267,8 @@ struct SessionState {
     current_action: Option<String>,
     last_action: Option<String>,
     last_action_at: Option<Instant>,
+    progress: Option<TaskProgress>,
+    step_override: Option<String>,
 }
 
 impl SessionState {
@@ -248,6 +282,8 @@ impl SessionState {
             current_action: None,
             last_action: None,
             last_action_at: None,
+            progress: None,
+            step_override: None,
         }
     }
 
@@ -257,6 +293,29 @@ impl SessionState {
                 || self
                     .active_hold_until
                     .is_some_and(|until| Instant::now() < until))
+    }
+
+    fn active_progress(&self) -> Option<(u16, u16)> {
+        if self.paused || self.is_working() {
+            self.progress.map(TaskProgress::as_tuple)
+        } else {
+            None
+        }
+    }
+
+    fn clear_expired_hold(&mut self) -> bool {
+        if !self.active
+            && !self.paused
+            && self
+                .active_hold_until
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            self.active_hold_until = None;
+            self.progress = None;
+            self.step_override = None;
+            return true;
+        }
+        false
     }
 
     fn status(&self, hud_window_ids: [u32; 3]) -> HudSessionStatus {
@@ -269,21 +328,66 @@ impl SessionState {
             last_action_age_secs: self.last_action_at.map(|t| t.elapsed().as_secs()),
             hud_window_ids,
             pin: crate::control::pin::active_summary(),
+            progress: self.progress,
+            step: self.step_override.clone(),
         }
     }
 
     fn formatted_hud_text(&self) -> String {
+        let prefix = self
+            .active_progress()
+            .map(|(cur, total)| format!("{cur}/{total} · "));
         if self.paused {
-            return self
+            let reason = self
                 .pause_reason
                 .clone()
                 .unwrap_or_else(|| "Paused · You have control".into());
+            return match prefix {
+                Some(p) => format!("{p}{reason}"),
+                None => reason,
+            };
         }
         let pin = crate::control::pin::active_summary();
+        if let Some(step) = self.step_override.as_deref().filter(|_| self.is_working()) {
+            let trimmed = step.trim_end_matches(['…', '.']);
+            let mut body = if self.active
+                && let Some(action) = self
+                    .current_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let verb = hud_control::format_active_status_with_pin(Some(action), None);
+                let verb = verb.strip_prefix("Working · ").unwrap_or(&verb);
+                format!("{trimmed} · {verb}")
+            } else {
+                format!("{trimmed}…")
+            };
+            if let Some(summary) = pin.as_ref() {
+                let total = summary.procs.len();
+                let noun = if total == 1 { "app" } else { "apps" };
+                body.push_str(&format!(" · Pinned: {total} {noun}"));
+            }
+            return match prefix {
+                Some(p) => format!("{p}{body}"),
+                None => body,
+            };
+        }
         if self.active {
-            hud_control::format_active_status_with_pin(self.current_action.as_deref(), pin.as_ref())
+            let body = hud_control::format_active_status_with_pin(
+                self.current_action.as_deref(),
+                pin.as_ref(),
+            );
+            match prefix {
+                Some(p) => format!("{p}{body}"),
+                None => body,
+            }
         } else if self.is_working() {
-            hud_control::format_active_status_with_pin(None, pin.as_ref())
+            let body = hud_control::format_active_status_with_pin(None, pin.as_ref());
+            match prefix {
+                Some(p) => format!("{p}{body}"),
+                None => body,
+            }
         } else {
             hud_control::format_idle_status_with_pin(
                 self.last_action.as_deref(),
@@ -432,7 +536,7 @@ mod unix_impl {
         // Immediately show the quiet muted Ready HUD.
         {
             let text = state.lock().await.formatted_hud_text();
-            host.show_status(false, text);
+            host.show_status(false, text, None);
         }
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -452,12 +556,14 @@ mod unix_impl {
                     }
                 }
                 _ = ticker.tick() => {
-                    let s = state.lock().await;
-                    if s.armed && !s.active && !s.paused && s.last_action_at.is_some() {
+                    let mut s = state.lock().await;
+                    let expired = s.clear_expired_hold();
+                    if s.armed && !s.active && !s.paused && (s.last_action_at.is_some() || expired) {
                         let working = s.is_working();
                         let text = s.formatted_hud_text();
+                        let progress = s.active_progress();
                         drop(s);
-                        host.show_status(working, text);
+                        host.show_status(working, text, progress);
                     }
                 }
                 accept = listener.accept() => {
@@ -477,7 +583,7 @@ mod unix_impl {
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetActivity { active, action } => {
-                                let (paused, working, text, status) = {
+                                let (paused, working, text, progress, status) = {
                                     let mut s = state.lock().await;
                                     s.active = active;
                                     if active {
@@ -490,8 +596,12 @@ mod unix_impl {
                                                 s.last_action = Some(done);
                                             }
                                             s.last_action_at = Some(Instant::now());
-                                            s.active_hold_until =
-                                                Some(Instant::now() + ACTIVE_HOLD_WINDOW);
+                                            let hold = if s.progress.is_some() || s.step_override.is_some() {
+                                                PROGRESS_HOLD_WINDOW
+                                            } else {
+                                                ACTIVE_HOLD_WINDOW
+                                            };
+                                            s.active_hold_until = Some(Instant::now() + hold);
                                         }
                                         s.current_action = None;
                                     }
@@ -499,16 +609,17 @@ mod unix_impl {
                                         s.paused,
                                         s.is_working(),
                                         s.formatted_hud_text(),
+                                        s.active_progress(),
                                         s.status(host.hud_window_ids()),
                                     )
                                 };
                                 if !paused {
-                                    host.show_status(working, text);
+                                    host.show_status(working, text, progress);
                                 }
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetPaused { paused, reason } => {
-                                let (text, status) = {
+                                let (working, text, progress, status) = {
                                     let mut s = state.lock().await;
                                     s.paused = paused;
                                     s.pause_reason = if paused {
@@ -520,10 +631,54 @@ mod unix_impl {
                                         s.active = false;
                                         s.active_hold_until = None;
                                         s.current_action = None;
+                                    } else if s.progress.is_some() || s.step_override.is_some() {
+                                        s.active_hold_until = Some(Instant::now() + PROGRESS_HOLD_WINDOW);
                                     }
-                                    (s.formatted_hud_text(), s.status(host.hud_window_ids()))
+                                    (
+                                        s.is_working(),
+                                        s.formatted_hud_text(),
+                                        s.active_progress(),
+                                        s.status(host.hud_window_ids()),
+                                    )
                                 };
-                                host.set_paused(paused, text);
+                                if paused {
+                                    host.set_paused(true, text, progress);
+                                } else {
+                                    host.show_status(working, text, progress);
+                                }
+                                let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
+                            }
+                            HudSessionRequest::SetProgress { step, progress, done } => {
+                                let (paused, working, text, active_prog, status) = {
+                                    let mut s = state.lock().await;
+                                    if done {
+                                        s.progress = None;
+                                        s.step_override = None;
+                                        s.active_hold_until = None;
+                                    } else {
+                                        if let Some(p) = progress {
+                                            s.progress = p.normalized();
+                                        }
+                                        if let Some(label) = step {
+                                            let trimmed = label.trim().to_owned();
+                                            s.step_override = (!trimmed.is_empty()).then_some(trimmed);
+                                        }
+                                        s.active_hold_until =
+                                            Some(Instant::now() + PROGRESS_HOLD_WINDOW);
+                                    }
+                                    (
+                                        s.paused,
+                                        s.is_working(),
+                                        s.formatted_hud_text(),
+                                        s.active_progress(),
+                                        s.status(host.hud_window_ids()),
+                                    )
+                                };
+                                if !paused {
+                                    host.show_status(working, text, active_prog);
+                                } else {
+                                    host.set_paused(true, text, active_prog);
+                                }
                                 let _ = write_response(&mut stream, &HudSessionResponse::Status(status), None).await;
                             }
                             HudSessionRequest::SetAgentNote { note } => {
@@ -580,7 +735,10 @@ mod unix_impl {
 
     pub fn ping_at(path: &Path) -> io::Result<HudSessionStatus> {
         match send_sync(path, &HudSessionRequest::Ping, Duration::from_millis(400))? {
-            (HudSessionResponse::Status(s), _) => Ok(s),
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected ping reply: {other:?}"
             ))),
@@ -616,7 +774,10 @@ mod unix_impl {
             &HudSessionRequest::SetAgentNote { note },
             Duration::from_millis(500),
         )? {
-            (HudSessionResponse::Status(s), _) => Ok(s),
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_agent_note reply: {other:?}"
             ))),
@@ -633,9 +794,37 @@ mod unix_impl {
             &HudSessionRequest::SetPaused { paused, reason },
             Duration::from_millis(300),
         )? {
-            (HudSessionResponse::Status(s), _) => Ok(s),
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected set_paused reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_progress_at(
+        path: &Path,
+        step: Option<String>,
+        progress: Option<TaskProgress>,
+        done: bool,
+    ) -> io::Result<HudSessionStatus> {
+        match send_sync(
+            path,
+            &HudSessionRequest::SetProgress {
+                step,
+                progress,
+                done,
+            },
+            Duration::from_millis(500),
+        )? {
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
+            (other, _) => Err(io::Error::other(format!(
+                "unexpected set_progress reply: {other:?}"
             ))),
         }
     }
@@ -646,7 +835,10 @@ mod unix_impl {
             &HudSessionRequest::EmitCue { cue },
             Duration::from_millis(120),
         )? {
-            (HudSessionResponse::Status(s), _) => Ok(s),
+            (HudSessionResponse::Status(s), _) => {
+                register_canvas(&s);
+                Ok(s)
+            }
             (other, _) => Err(io::Error::other(format!(
                 "unexpected emit_cue reply: {other:?}"
             ))),
@@ -836,6 +1028,15 @@ mod unix_impl {
             .is_some()
     }
 
+    pub fn notify_progress_default(
+        step: Option<String>,
+        progress: Option<TaskProgress>,
+        done: bool,
+    ) -> Option<HudSessionStatus> {
+        let path = default_socket_path().ok()?;
+        set_progress_at(&path, step, progress, done).ok()
+    }
+
     /// Fast check for whether a resident `hud-session` socket is currently available.
     pub fn is_socket_available() -> bool {
         if std::env::var_os(DISABLE_HUD_SESSION_ENV).is_some_and(|v| v == "1" || v == "true") {
@@ -929,6 +1130,13 @@ mod fallback_impl {
     pub fn notify_paused_default(_paused: bool, _reason: Option<String>) -> bool {
         false
     }
+    pub fn notify_progress_default(
+        _step: Option<String>,
+        _progress: Option<TaskProgress>,
+        _done: bool,
+    ) -> Option<HudSessionStatus> {
+        None
+    }
     pub fn is_socket_available() -> bool {
         false
     }
@@ -954,6 +1162,7 @@ mod tests {
 
     struct FakeHudHost {
         statuses: StdMutex<Vec<String>>,
+        progress_updates: StdMutex<Vec<(bool, String, Option<(u16, u16)>)>>,
         notes: StdMutex<Vec<Option<phase2::AgentNote>>>,
         cues: StdMutex<Vec<HudSessionCue>>,
         dismissed: AtomicBool,
@@ -966,6 +1175,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 statuses: StdMutex::new(Vec::new()),
+                progress_updates: StdMutex::new(Vec::new()),
                 notes: StdMutex::new(Vec::new()),
                 cues: StdMutex::new(Vec::new()),
                 dismissed: AtomicBool::new(false),
@@ -977,11 +1187,19 @@ mod tests {
     }
 
     impl HudSessionHost for FakeHudHost {
-        fn show_status(&self, _active: bool, text: String) {
-            self.statuses.lock().unwrap().push(text);
+        fn show_status(&self, active: bool, text: String, progress: Option<(u16, u16)>) {
+            self.statuses.lock().unwrap().push(text.clone());
+            self.progress_updates
+                .lock()
+                .unwrap()
+                .push((active, text, progress));
         }
-        fn set_paused(&self, _paused: bool, text: String) {
-            self.statuses.lock().unwrap().push(text);
+        fn set_paused(&self, _paused: bool, text: String, progress: Option<(u16, u16)>) {
+            self.statuses.lock().unwrap().push(text.clone());
+            self.progress_updates
+                .lock()
+                .unwrap()
+                .push((false, text, progress));
         }
         fn set_agent_note(&self, note: Option<phase2::AgentNote>) {
             self.notes.lock().unwrap().push(note);
@@ -1135,6 +1353,85 @@ mod tests {
         assert!(host.stream_stopped.load(Ordering::SeqCst));
         assert!(!sock.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progress_step_renders_fraction_ring_and_done_clears_back_to_ready() {
+        let (dir, sock) = temp_sock("progress");
+        let host = Arc::new(FakeHudHost::new());
+        let (_revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
+
+        let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), revoke_rx));
+        for _ in 0..40 {
+            if ping_at(&sock).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let st = set_progress_at(
+            &sock,
+            Some("Opening Tuile in Spotlight".into()),
+            Some(TaskProgress {
+                current: 2,
+                total: 4,
+            }),
+            false,
+        )
+        .expect("set progress");
+        assert_eq!(
+            st.progress,
+            Some(TaskProgress {
+                current: 2,
+                total: 4,
+            })
+        );
+        assert_eq!(st.step.as_deref(), Some("Opening Tuile in Spotlight"));
+
+        // While an action runs mid-step, keep the n/x prefix and combine step + verb.
+        let _ = set_activity_at(&sock, true, Some("click".into())).expect("active click");
+        let _ = set_activity_at(&sock, false, Some("click".into())).expect("idle click");
+
+        // Pausing keeps the progress fraction while switching to amber paused copy.
+        let _ = set_paused_at(&sock, true, None).expect("pause");
+        let _ = set_paused_at(&sock, false, None).expect("resume");
+
+        // Marking done clears progress + step and settles back to Ready.
+        let done = set_progress_at(&sock, None, None, true).expect("done");
+        assert_eq!(done.progress, None);
+        assert_eq!(done.step, None);
+
+        {
+            let updates = host.progress_updates.lock().unwrap();
+            assert!(
+                updates.iter().any(|(active, text, prog)| {
+                    *active && text == "2/4 · Opening Tuile in Spotlight…" && *prog == Some((2, 4))
+                }),
+                "expected active step progress update, got {updates:?}"
+            );
+            assert!(
+                updates.iter().any(|(active, text, prog)| {
+                    *active
+                        && text == "2/4 · Opening Tuile in Spotlight · Clicking…"
+                        && *prog == Some((2, 4))
+                }),
+                "expected combined step+action update, got {updates:?}"
+            );
+            assert!(
+                updates.iter().any(|(_, text, prog)| {
+                    text == "2/4 · Paused · You have control" && *prog == Some((2, 4))
+                }),
+                "expected paused progress update, got {updates:?}"
+            );
+            let last = updates.last().expect("final update");
+            assert!(!last.0, "done should settle pill to Ready: {last:?}");
+            assert!(last.1.starts_with("Ready"), "done should show Ready: {last:?}");
+            assert_eq!(last.2, None, "done should clear progress ring: {last:?}");
+        }
+
+        assert!(revoke_at(&sock).expect("revoke"));
+        server.await.expect("server join").expect("server ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

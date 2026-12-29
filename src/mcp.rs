@@ -721,6 +721,13 @@ fn tools() -> Value {
                 "speed":{"type":"number","minimum":0.5,"maximum":2.5},
                 "font_size_pt":{"type":"number","minimum":12.0,"maximum":28.0}
             },"required":["action"],"additionalProperties":false}},
+        {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
+            "type":"object","properties":{
+                "step":{"type":"string","description":"Short plain-English description of what you are doing right now (e.g. 'Opening Tuile in Spotlight')."},
+                "current":{"type":"integer","minimum":0,"maximum":999,"description":"Current step number n in an n/x task sequence."},
+                "total":{"type":"integer","minimum":1,"maximum":999,"description":"Total steps x in an n/x task sequence."},
+                "done":{"type":"boolean","default":false,"description":"Clear the active step and progress ring and return the pill to Ready."}
+            },"additionalProperties":false}},
         {"name":"session_status","description":"Read session state, look up a result, or take a HUD command addressed to this client.","inputSchema":{
             "type":"object","properties":{
                 "get_result":id,
@@ -736,6 +743,72 @@ static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::phase2::AgentN
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::AgentNoteStore::new()));
 static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::phase2::TeleprompterState>> =
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::phase2::TeleprompterState::new()));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpHudProgressArgs {
+    step: Option<String>,
+    current: Option<u16>,
+    total: Option<u16>,
+    #[serde(default)]
+    done: bool,
+}
+
+fn handle_mcp_hud_progress(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+    let req: McpHudProgressArgs = params(args)?;
+    let progress = match (req.current, req.total) {
+        (Some(current), Some(total)) if total > 0 => Some(crate::hud_session::TaskProgress {
+            current: current.min(total),
+            total,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(error(
+                -32602,
+                "Pass both current and total (with total >= 1), or omit both",
+            ));
+        }
+    };
+    let step = req
+        .step
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let updated_resident = if use_hud_session {
+        let _ = crate::hud_session::ensure_running();
+        crate::hud_session::notify_progress_default(step.clone(), progress, req.done).is_some()
+    } else {
+        false
+    };
+    if !updated_resident {
+        if req.done {
+            crate::overlay::set_live_hud_activity(false, Some("Ready".into()), None);
+        } else {
+            let text = match (progress, step.as_deref()) {
+                (Some(p), Some(s)) => {
+                    format!("{}/{} · {}…", p.current, p.total, s.trim_end_matches(['…', '.']))
+                }
+                (Some(p), None) => format!("{}/{} · Working…", p.current, p.total),
+                (None, Some(s)) => format!("{}…", s.trim_end_matches(['…', '.'])),
+                (None, None) => "Working…".into(),
+            };
+            crate::overlay::set_live_hud_activity(
+                true,
+                Some(text),
+                progress.map(crate::hud_session::TaskProgress::as_tuple),
+            );
+        }
+    }
+    Ok(tool_result(
+        json!({
+            "updated": true,
+            "resident_hud": updated_resident,
+            "step": step,
+            "progress": progress,
+            "done": req.done,
+        }),
+        false,
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1159,6 +1232,7 @@ impl Dispatcher<'_> {
             "overlay_annotate" => self.annotate(params(args)?).await,
             "overlay_agent_note" => handle_mcp_agent_note(args),
             "overlay_teleprompter" => handle_mcp_teleprompter(args),
+            "hud_progress" => handle_mcp_hud_progress(args, self.use_hud_session),
             _ => Err(error(-32602, "Unknown tool")),
         }
     }

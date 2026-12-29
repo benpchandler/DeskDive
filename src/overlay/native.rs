@@ -147,10 +147,12 @@ enum Command {
     SetLiveStatus {
         active: bool,
         status: Option<Arc<str>>,
+        progress: Option<(u16, u16)>,
     },
     SetLivePaused {
         paused: bool,
         status: Option<Arc<str>>,
+        progress: Option<(u16, u16)>,
     },
     EmitLiveCue(HudCueKind),
     DismissLiveHud,
@@ -212,9 +214,10 @@ pub fn set_live_hud_status(status: Option<String>) {
     }
 }
 
-/// Update the live native Control HUD pill's status text and active/ready visual state
+/// Update the live native Control HUD pill's status text, active/ready visual state,
+/// and optional `(current, total)` circular task progress ring
 /// (`active == true` renders Emerald `Running` + Stop; `active == false` renders muted `Ready` without Stop).
-pub fn set_live_hud_activity(active: bool, status: Option<String>) {
+pub fn set_live_hud_activity(active: bool, status: Option<String>, progress: Option<(u16, u16)>) {
     if let Ok(guard) = LIVE_OVERLAY.lock()
         && let Some((weak_tx, wake)) = guard.as_ref()
         && let Some(tx) = weak_tx.upgrade()
@@ -223,6 +226,7 @@ pub fn set_live_hud_activity(active: bool, status: Option<String>) {
             Command::SetLiveStatus {
                 active,
                 status: status.map(Arc::from),
+                progress,
             },
             Box::new(|_| {}),
         ));
@@ -232,9 +236,10 @@ pub fn set_live_hud_activity(active: bool, status: Option<String>) {
     }
 }
 
-/// Update the live native Control HUD pill's paused/amber visual state and status text
+/// Update the live native Control HUD pill's paused/amber visual state, status text,
+/// and optional `(current, total)` circular task progress ring
 /// (e.g. amber "Paused · You have control" on physical takeover, restoring emerald on resume).
-pub fn set_live_hud_paused(paused: bool, status: Option<String>) {
+pub fn set_live_hud_paused(paused: bool, status: Option<String>, progress: Option<(u16, u16)>) {
     if let Ok(guard) = LIVE_OVERLAY.lock()
         && let Some((weak_tx, wake)) = guard.as_ref()
         && let Some(tx) = weak_tx.upgrade()
@@ -243,6 +248,7 @@ pub fn set_live_hud_paused(paused: bool, status: Option<String>) {
             Command::SetLivePaused {
                 paused,
                 status: status.map(Arc::from),
+                progress,
             },
             Box::new(|_| {}),
         ));
@@ -719,6 +725,7 @@ struct Hud<S> {
     canvas_presentation: HudPresentation,
     live_agent_note: Option<phase2::AgentNote>,
     live_status_override: Option<Arc<str>>,
+    live_progress: Option<(u16, u16)>,
     canvas_agent_note: Option<phase2::AgentNote>,
     canvas_pause_annotate: phase2::PauseAnnotateSession,
     replay_visible: bool,
@@ -804,6 +811,7 @@ impl<S: Surfaces> Hud<S> {
             canvas_presentation: HudPresentation::None,
             live_agent_note: None,
             live_status_override: None,
+            live_progress: None,
             canvas_agent_note: None,
             canvas_pause_annotate: phase2::PauseAnnotateSession::default(),
             replay_visible: false,
@@ -1179,6 +1187,7 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::SetStatusOverride(status) => {
                 self.live_status_override = status;
+                self.live_progress = None;
                 let mut scene = match self.scene.clone() {
                     Some(scene) => scene,
                     None => self.ready_scene()?,
@@ -1186,8 +1195,13 @@ impl<S: Surfaces> Hud<S> {
                 scene.pill = PillState::Ready;
                 self.present(scene, false)
             }
-            Command::SetLiveStatus { active, status } => {
+            Command::SetLiveStatus {
+                active,
+                status,
+                progress,
+            } => {
                 self.live_status_override = status;
+                self.live_progress = progress.filter(|(_, total)| *total > 0);
                 let mut scene = match self.scene.clone() {
                     Some(scene) => scene,
                     None => self.ready_scene()?,
@@ -1199,8 +1213,13 @@ impl<S: Surfaces> Hud<S> {
                 };
                 self.present(scene, false)
             }
-            Command::SetLivePaused { paused, status } => {
+            Command::SetLivePaused {
+                paused,
+                status,
+                progress,
+            } => {
                 self.live_status_override = status;
+                self.live_progress = progress.filter(|(_, total)| *total > 0);
                 let mut scene = match self.scene.clone() {
                     Some(scene) => scene,
                     None => self.ready_scene()?,
@@ -1243,6 +1262,7 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::DismissLiveHud => {
                 self.live_status_override = None;
+                self.live_progress = None;
                 self.live_agent_note = None;
                 self.scene = None;
                 self.set_mapped(false)
@@ -1538,8 +1558,9 @@ impl<S: Surfaces> Hud<S> {
             _ => None,
         };
         let status_override = self.live_status_override.as_deref();
+        let progress = self.live_progress;
         let mut layout = |notice| {
-            PillLayout::layout_with_status(
+            let mut l = PillLayout::layout_with_status(
                 scene,
                 dock,
                 options.clone(),
@@ -1548,7 +1569,9 @@ impl<S: Surfaces> Hud<S> {
                 self.windows.supports_confirmation(),
                 notice,
                 status_override,
-            )
+            );
+            l.progress = progress;
+            l
         };
         let face = layout(notice);
         // A long explanation must not cost the operator the Resume target.

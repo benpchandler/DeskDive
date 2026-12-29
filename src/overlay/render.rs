@@ -61,6 +61,45 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
+fn progress_arc(cx: f32, cy: f32, radius: f32, fraction: f32) -> Option<Path> {
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac <= 0.0 || radius <= 0.0 {
+        return None;
+    }
+    if frac >= 0.999 {
+        return PathBuilder::from_circle(cx, cy, radius);
+    }
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = frac * std::f32::consts::TAU;
+    let steps = ((frac * 48.0).ceil() as usize).max(6);
+    let mut p = PathBuilder::new();
+    for i in 0..=steps {
+        let angle = start + sweep * (i as f32 / steps as f32);
+        let px = cx + radius * angle.cos();
+        let py = cy + radius * angle.sin();
+        if i == 0 {
+            p.move_to(px, py);
+        } else {
+            p.line_to(px, py);
+        }
+    }
+    p.finish()
+}
+
+fn draw_progress_ring(p: &mut Pixmap, x: f32, y: f32, s: f32, current: u16, total: u16, color: Color) {
+    let radius = 7.5 * s;
+    if let Some(track) = PathBuilder::from_circle(x, y, radius) {
+        stroke(p, &track, alpha(INK, 0.24), 2.1 * s);
+    }
+    let frac = (f32::from(current.min(total)) / f32::from(total.max(1))).clamp(0.0, 1.0);
+    if let Some(arc) = progress_arc(x, y, radius, frac) {
+        stroke(p, &arc, color, 2.4 * s);
+    }
+    if let Some(dot) = PathBuilder::from_circle(x, y, 2.4 * s) {
+        fill(p, &dot, color);
+    }
+}
+
 pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
     let b = Rect {
         x: 0,
@@ -1221,7 +1260,9 @@ impl Renderer {
                     StatusListening
                 }
                 PillState::Paused => {
-                    if layout.status_override.is_some() {
+                    if let Some((current, total)) = layout.progress.filter(|(_, t)| *t > 0) {
+                        draw_progress_ring(&mut p, x, y, s, current, total, AMBER);
+                    } else if layout.status_override.is_some() {
                         fill(
                             &mut p,
                             &PathBuilder::from_circle(x, y, 5. * s).unwrap(),
@@ -1251,7 +1292,9 @@ impl Renderer {
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    if layout.status_override.is_some() {
+                    if let Some((current, total)) = layout.progress.filter(|(_, t)| *t > 0) {
+                        draw_progress_ring(&mut p, x, y, s, current, total, EMERALD);
+                    } else if layout.status_override.is_some() {
                         fill(
                             &mut p,
                             &PathBuilder::from_circle(x, y, 5. * s).unwrap(),

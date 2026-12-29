@@ -184,8 +184,11 @@ unsafe extern "C" {
 static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 pub(crate) fn set_resident_hud_canvas(pid: u32, canvas_window_id: u32) {
-    if let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock() {
-        *slot = (pid != 0 && canvas_window_id != 0).then_some((pid, canvas_window_id));
+    if pid != 0
+        && canvas_window_id != 0
+        && let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock()
+    {
+        *slot = Some((pid, canvas_window_id));
     }
 }
 
@@ -305,6 +308,109 @@ pub(super) fn capture_scaled(
     capture_inner(screens, bounds, Some(target_size))
 }
 
+fn is_sck_timeout(err: &DesktopError) -> bool {
+    matches!(err, DesktopError::Backend(msg) if msg.contains("error 60"))
+}
+
+/// Silent last-resort macOS display capture via `/usr/sbin/screencapture -x` when
+/// ScreenCaptureKit times out (`error 60`). Never flashes UI or writes to Desktop.
+fn screencapture_cli_fallback(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<RgbaImage, DesktopError> {
+    let single = screens
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.pixels == bounds)
+        .ok_or_else(|| {
+            DesktopError::Backend("ScreenCaptureKit timeout fallback only supports single display".into())
+        })?;
+    let display_idx = single.0 + 1; // screencapture -D is 1-based
+    let tmp = std::env::temp_dir().join(format!(
+        "deskdive-fb-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp.clone());
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-D", &display_idx.to_string()])
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| DesktopError::Backend(format!("screencapture fallback failed: {e}")))?;
+    if !status.success() {
+        return Err(DesktopError::Backend(format!(
+            "screencapture fallback exited with {status}"
+        )));
+    }
+    let img = image::open(&tmp)
+        .map_err(|e| DesktopError::Backend(format!("screencapture decode failed: {e}")))?
+        .to_rgba8();
+    let img = if let Some((tw, th)) = target_size
+        && tw > 0
+        && th > 0
+        && (tw != img.width() || th != img.height())
+    {
+        image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle)
+    } else if img.width() != bounds.width || img.height() != bounds.height {
+        image::imageops::resize(
+            &img,
+            bounds.width,
+            bounds.height,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    Ok(img)
+}
+
+fn capture_displays_with_recovery(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+    excluded: [u32; 3],
+    generation: u64,
+    check_access: impl Fn() -> Result<(), DesktopError>,
+) -> Result<RgbaImage, DesktopError> {
+    match capture_displays(screens, bounds, target_size, excluded, generation) {
+        Ok(frame) => Ok(frame),
+        Err(err) => {
+            check_access()?;
+            if !is_sck_timeout(&err) {
+                return Err(err);
+            }
+            // Stop any conflicting resident SCStream and retry one-shot SCK once cleanly.
+            unsafe { dd_stream_stop() };
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            match capture_displays(screens, bounds, target_size, excluded, generation) {
+                Ok(frame) => Ok(frame),
+                Err(retry_err) => {
+                    check_access()?;
+                    if is_sck_timeout(&retry_err)
+                        && let Ok(fb) = screencapture_cli_fallback(screens, bounds, target_size)
+                    {
+                        return Ok(fb);
+                    }
+                    Err(retry_err)
+                }
+            }
+        }
+    }
+}
+
 fn capture_inner(
     screens: &[Screen],
     bounds: Rect,
@@ -317,12 +423,14 @@ fn capture_inner(
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame =
-        capture_displays(screens, bounds, target_size, excluded, generation).or_else(|error| {
-            // Access can be revoked while the native batch is in flight.
-            check_access()?;
-            Err(error)
-        })?;
+    let frame = capture_displays_with_recovery(
+        screens,
+        bounds,
+        target_size,
+        excluded,
+        generation,
+        check_access,
+    )?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
@@ -333,7 +441,7 @@ fn capture_inner(
 
 /// Capture on behalf of a resident hud-session process, returning (image, warm_stream).
 /// Excludes this process's own HUD windows and reuses the resident ScreenCaptureKit stream
-/// when available, falling back to one-shot ScreenCaptureKit capture (and warming the stream).
+/// when available, waiting briefly on cold start instead of colliding with one-shot SCK.
 pub(crate) fn capture_for_hud_session(
     display_id: u32,
     bounds: Rect,
@@ -361,35 +469,52 @@ pub(crate) fn capture_for_hud_session(
             let (ids, count) = active_ids(excluded);
             let byte_len = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
             let mut buf = vec![0u8; byte_len];
-            let rc = unsafe {
-                dd_stream_try_capture(
-                    single.id,
-                    tw,
-                    th,
-                    ids.as_ptr(),
-                    count,
-                    generation,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            };
-            if rc == 0 {
-                RgbaImage::from_raw(tw, th, buf).inspect(|_| {
-                    warm = true;
-                })
-            } else {
-                None
+            let mut captured = None;
+            // First try is immediate when warm; if cold-starting or resizing (rc == 1),
+            // wait briefly for the first SCStream frame so we don't collide with one-shot SCK.
+            for attempt in 0..10 {
+                let rc = unsafe {
+                    dd_stream_try_capture(
+                        single.id,
+                        tw,
+                        th,
+                        ids.as_ptr(),
+                        count,
+                        generation,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                if rc == 0 {
+                    if let Some(img) = RgbaImage::from_raw(tw, th, buf) {
+                        warm = attempt == 0;
+                        captured = Some(img);
+                    }
+                    break;
+                }
+                if rc < 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(35));
             }
+            captured
         } else {
             None
         };
         match fast {
             Some(img) => img,
-            None => capture_displays(&displays, bounds, target_size, excluded, generation)
-                .or_else(|error| {
-                    check_access()?;
-                    Err(error)
-                })?,
+            None => {
+                // Stop any in-flight stream before falling back to one-shot SCK to avoid contention.
+                unsafe { dd_stream_stop() };
+                capture_displays_with_recovery(
+                    &displays,
+                    bounds,
+                    target_size,
+                    excluded,
+                    generation,
+                    check_access,
+                )?
+            }
         }
     };
     if !HUD.lock().unwrap().post_capture_covered(before) {
@@ -1091,9 +1216,67 @@ fn ax_hit_pid_at(p: CGPoint) -> Option<i32> {
     }
 }
 
+/// Live Accessibility query for the currently focused application's PID.
+/// Unlike `NSWorkspace.sharedWorkspace.frontmostApplication`, this is never stale on
+/// Tokio worker threads or in processes without an active AppKit window loop.
+fn ax_focused_app_pid() -> Option<i32> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFStringCreateWithCString(
+            allocator: CFRef,
+            bytes: *const c_char,
+            encoding: u32,
+        ) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    const UTF8: u32 = 0x08000100;
+    const NO_VALUE: i32 = -25212;
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let key = CFStringCreateWithCString(std::ptr::null(), c"AXFocusedApplication".as_ptr(), UTF8);
+        if key.is_null() {
+            return None;
+        }
+        let key = AxRef(key);
+        let mut val: CFRef = std::ptr::null();
+        let status = AXUIElementCopyAttributeValue(sys.0, key.0, &mut val);
+        if (status != 0 && status != NO_VALUE) || val.is_null() {
+            return None;
+        }
+        let app = AxRef(val);
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
 /// If a non-activating elevated launcher (such as Spotlight / Siri AI / Raycast) currently
 /// holds macOS Accessibility focus in unpinned mode, return its `(pid, focused_window_rect)`.
-fn ax_focused_elevated_window() -> Option<(i32, CGRect)> {
+fn ax_focused_elevated_window(top_layer0_pid: Option<i32>) -> Option<(i32, CGRect)> {
     if crate::control::pin::is_pinned() {
         return None;
     }
@@ -1156,9 +1339,7 @@ fn ax_focused_elevated_window() -> Option<(i32, CGRect)> {
         if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
             return None;
         }
-        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
-        let front = msg!(workspace, c"frontmostApplication", objc::Id);
-        if msg!(front, c"processIdentifier", i32) == pid {
+        if top_layer0_pid == Some(pid) {
             return None;
         }
         if is_elevated_security_bundle(bundle_id(pid).as_deref()) {
@@ -1201,9 +1382,19 @@ pub(super) fn front_window(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
+    let top_layer0_pid = list.iter().find_map(|dict| unsafe {
+        let value = |key| CFDictionaryGetValue(*dict, key);
+        let layer = value(window::kCGWindowLayer.cast());
+        if !layer.is_null() && msg!(layer, c"intValue", i32) == 0 {
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            (pid > 0).then_some(pid)
+        } else {
+            None
+        }
+    });
     let mut cached_elevated_focus: Option<Option<(i32, CGRect)>> = None;
     let mut elevated_focus = || -> Option<(i32, CGRect)> {
-        *cached_elevated_focus.get_or_insert_with(ax_focused_elevated_window)
+        *cached_elevated_focus.get_or_insert_with(|| ax_focused_elevated_window(top_layer0_pid))
     };
     let mut cached_ax_hit: Option<Option<i32>> = None;
     let mut ax_hit = |p: CGPoint| -> Option<i32> {
@@ -1354,9 +1545,14 @@ pub(super) fn front_window(
                         continue;
                     }
                 } else {
-                    let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
-                    let front = msg!(workspace, c"frontmostApplication", objc::Id);
-                    if msg!(front, c"processIdentifier", i32) != pid {
+                    // Use live AXFocusedApplication PID instead of NSWorkspace.frontmostApplication,
+                    // which caches per-runloop and goes stale on Tokio worker threads after switching apps.
+                    let front_pid = ax_focused_app_pid().unwrap_or_else(|| {
+                        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+                        let front = msg!(workspace, c"frontmostApplication", objc::Id);
+                        msg!(front, c"processIdentifier", i32)
+                    });
+                    if front_pid != pid {
                         return None;
                     }
                 }
