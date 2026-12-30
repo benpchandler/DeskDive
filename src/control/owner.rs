@@ -1925,8 +1925,13 @@ impl Owner {
             .await;
             // Settle the previous deferred comparison against this action's
             // pre-frame. Its post-frame must count only toward the current input.
+            // Never capture before Wait/WaitUntil so we don't freeze a pre-transition window.
             if outstanding
                 && matches!(result, Ok(AdmissionDecision::Allow))
+                && !matches!(
+                    update,
+                    Update::Ready(Action::Wait(_) | Action::WaitUntil { .. })
+                )
                 && let Err(error) = work.before().await
             {
                 result = Err(error);

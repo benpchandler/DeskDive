@@ -157,7 +157,11 @@ impl crate::desktop::semantic::page::PageElement for Node<'_> {
     }
 
     fn url(&self) -> Option<String> {
-        self.element.url_string(c"AXURL").ok().flatten()
+        self.element
+            .url_string(c"AXURL")
+            .ok()
+            .flatten()
+            .or_else(|| self.element.url_string(c"AXDocument").ok().flatten())
     }
 
     fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect> {

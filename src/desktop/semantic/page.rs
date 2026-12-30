@@ -283,10 +283,11 @@ fn find_primary_web_area<E: PageElement>(
             }
             continue;
         }
-        // Skip browser toolbars, menus, and tab bars when hunting for AXWebArea.
+        // Skip browser toolbars, menus, and leaf controls when hunting for AXWebArea.
+        // Keep AXTabGroup traversable because Safari hosts its active AXWebArea inside AXTabGroup.
         if matches!(
             role.as_str(),
-            "AXToolbar" | "AXMenuBar" | "AXMenu" | "AXTabGroup" | "AXButton" | "AXStaticText"
+            "AXToolbar" | "AXMenuBar" | "AXMenu" | "AXButton" | "AXStaticText"
         ) {
             continue;
         }
@@ -724,5 +725,47 @@ mod tests {
         assert_eq!(page.source, "ax_window");
         assert!(page.truncated);
         assert!(page.text.len() <= 250);
+    }
+
+    #[test]
+    fn finds_safari_web_area_nested_inside_tab_group() {
+        let safari_window = FakeElement {
+            title: Some("Boards — Safari".into()),
+            children: vec![FakeElement {
+                children: vec![FakeElement {
+                    children: vec![FakeElement {
+                        children: vec![FakeElement {
+                            url: Some("https://tuile.dev/docs/boards/".into()),
+                            title: Some("Boards".into()),
+                            bounds: Some(Rect {
+                                x: 0,
+                                y: 90,
+                                width: 1400,
+                                height: 850,
+                            }),
+                            children: vec![FakeElement {
+                                value: Some("Visual boards inside Safari AXTabGroup.".into()),
+                                ..elem("AXStaticText")
+                            }],
+                            ..elem("AXWebArea")
+                        }],
+                        ..elem("AXScrollArea")
+                    }],
+                    ..elem("AXTabGroup")
+                }],
+                ..elem("AXSplitGroup")
+            }],
+            ..elem("AXWindow")
+        };
+
+        let page = extract_page(
+            safari_window,
+            "Safari".into(),
+            "77".into(),
+            PageReadOptions::default(),
+        );
+        assert_eq!(page.source, "ax_web_area");
+        assert_eq!(page.url.as_deref(), Some("https://tuile.dev/docs/boards/"));
+        assert!(page.text.contains("Visual boards inside Safari AXTabGroup."));
     }
 }

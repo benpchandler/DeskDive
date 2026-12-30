@@ -885,6 +885,9 @@ impl Work {
                 .as_ref()
                 .map(|o| o.observation_id)
                 .unwrap_or_default();
+            // WaitUntil waits for focus/app/input transitions; drop any pre-wait
+            // frame so the very next step re-anchors to the newly focused window.
+            self.last = None;
             return Ok(executed(
                 Receipt {
                     observation_id,
