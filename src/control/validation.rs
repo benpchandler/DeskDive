@@ -155,10 +155,12 @@ impl ControlValidation {
     }
 
     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
-        require(
-            (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
-            "Expected 1 to 3 steps",
-        )?;
+        if !(1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()) {
+            return Err(ControlError::InvalidRequest(format!(
+                "Expected 1 to {} steps",
+                ActionBlock::MAX_STEPS
+            )));
+        }
         block
             .steps()
             .iter()

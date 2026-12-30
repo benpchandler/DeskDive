@@ -186,7 +186,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "action_block",
-            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            "When blocks are enabled, front-load up to 16 sequential steps in one call. Use exactly one action per item. A review stops the sequence.",
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
                 "items":{"type":"object","additionalProperties":false,"properties":{
                     "move":{"type":"object","properties":{"target":target},"required":["target"]},
@@ -373,7 +373,7 @@ impl ActionBlock {
         let mut steps = Vec::new();
         loop {
             if steps.len() == Self::MAX_STEPS {
-                return Err(invalid("Expected 1 to 3 steps"));
+                return Err(invalid(format!("Expected 1 to {} steps", Self::MAX_STEPS)));
             }
             let (verb, arg) = rest.split_once(' ').ok_or_else(syntax)?;
             let (field, raw) = arg.trim_start().split_once('=').ok_or_else(syntax)?;
@@ -734,9 +734,12 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         "action_block" => {
             let mut steps = args["steps"].clone();
             normalize_block_targets(&mut steps, true)?;
-            return serde_json::from_value(steps)
-                .map(Update::Block)
-                .map_err(|_| invalid("Expected 1 to 3 complete action steps"));
+            return serde_json::from_value(steps).map(Update::Block).map_err(|_| {
+                invalid(format!(
+                    "Expected 1 to {} complete action steps",
+                    ActionBlock::MAX_STEPS
+                ))
+            });
         }
         "annotate" => {
             let shapes = match args.get("shapes") {

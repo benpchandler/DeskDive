@@ -12,7 +12,7 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 pub struct ActionBlock(Vec<ActionBlockStep>);
 
 impl ActionBlock {
-    pub const MAX_STEPS: usize = 6;
+    pub const MAX_STEPS: usize = 16;
 
     pub fn new(steps: Vec<ActionBlockStep>) -> Result<Self, ControlError> {
         let block = Self(steps);

@@ -880,7 +880,7 @@ fn tools() -> Value {
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
         "properties":{
             "ready":action,
-            "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Run up to 6 optimistic steps in one call (e.g. Cmd+Space, wait 180ms, type_text). Pair with post_action='client_managed' and return_observation=true for a settled post-block frame."},
+            "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Front-load up to 16 optimistic steps in one call with wait_until checkpoints (e.g. Spotlight -> wait_until(app) -> Cmd+T -> wait_until(editable) -> type_text URL -> Return). Pair with post_action='client_managed' and return_observation=false when following up with desktop_read_page, or return_observation=true for a settled post-block frame."},
             "semantic_action":{"type":"object","required":["intent","target","expected_effect"],
                 "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
         }});
@@ -899,7 +899,7 @@ fn tools() -> Value {
                 "max_chars":{"type":"integer","minimum":200,"maximum":40000,"default":12000,"description":"Maximum characters of readable document text to return."},
                 "include_bounds":{"type":"boolean","default":true,"description":"Include screen pixel bounds on extracted links and interactive controls."}
             }}},
-        {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Prefer Spotlight (Cmd+Space) and standard macOS shortcuts (Cmd+T, Cmd+N, Cmd+L, Cmd+W, Cmd+A, Tab, Return) batched in update.block (up to 6 steps) with post_action='client_managed' and return_observation=true over slow single-step clicking. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
+        {"name":"desktop_act","description":"Submit one action or front-loaded update.block (up to 16 steps). Non-spatial keyboard/Spotlight/wait_until blocks can run directly on Turn 1 without a prior desktop_observe or envelope. Prefer front-loading Spotlight (Cmd+Space) + wait_until checkpoints + standard macOS shortcuts (Cmd+T, Cmd+N, Cmd+L, Cmd+W, Cmd+A, Tab, Return) in one update.block with post_action='client_managed' and following web/doc navigation with desktop_read_page instead of vision-scrolling. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{
                 "envelope":envelope,"action":action,"update":update,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},

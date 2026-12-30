@@ -3646,3 +3646,64 @@ async fn desktop_read_page_validates_schema_and_rejects_unknown_params() {
         replies[0]
     );
 }
+
+#[tokio::test]
+async fn mcp_frontloaded_11_step_block_runs_without_prior_observe() {
+    use deskdive::desktop::DesktopBackend;
+    let io = Arc::new(Harness::default());
+    // Simulate normal UI visual progress across the 11-step sequence.
+    let samples = Harness::default();
+    for i in 1u8..=12 {
+        samples.pixel.store(i.wrapping_mul(20), Ordering::Relaxed);
+        let frame = samples.observe(Default::default()).await.unwrap();
+        io.observations.lock().unwrap().push_back(frame);
+    }
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+
+    // Turn 1: cold session (no prior desktop_observe, no envelope) executes an
+    // 11-step front-loaded keyboard + wait block in a single MCP call (up to 16 steps).
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({
+                "update": {
+                    "block": [
+                        {"press_key": {"chord": ["Command", "Space"]}},
+                        {"wait": {"ms": 1}},
+                        {"type_text": {"text": "Google Chrome"}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Command", "t"]}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Command", "l"]}},
+                        {"wait": {"ms": 1}},
+                        {"type_text": {"text": "https://tuile.dev/docs/boards/"}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Tab"]}}
+                    ]
+                },
+                "post_action": "client_managed",
+                "return_observation": false
+            }),
+        )],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0]["result"]["isError"], false,
+        "unexpected error: {}",
+        replies[0]
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["outcome"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["outcome"]["completed_steps"],
+        11
+    );
+}

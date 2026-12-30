@@ -464,6 +464,7 @@ fn terse_proposals_are_complete_and_mode_checked() {
     assert!(
         matches!(parse(r#"key name="Enter""#).unwrap().steps(),[ActionBlockStep::PressKey{chord}] if chord==&["Enter"])
     );
+    let over_limit = vec![r#"key name="a""#; ActionBlock::MAX_STEPS + 1].join("; ");
     for line in [
         "",
         "type text=\"no end",
@@ -472,7 +473,7 @@ fn terse_proposals_are_complete_and_mode_checked() {
         "key name=\"a\"\ntype text=\"b\"",
         "stop",
         r#"type text="ok"; key name="""#,
-        r#"key name="a"; key name="b"; key name="c"; key name="d"; key name="e"; key name="f"; key name="g""#,
+        over_limit.as_str(),
     ] {
         assert!(parse(line).is_err(), "{line}");
     }
