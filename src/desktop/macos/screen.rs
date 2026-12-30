@@ -1770,10 +1770,25 @@ pub(super) fn front_window(
                         continue;
                     }
                 } else {
-                    // Use live AXFocusedApplication PID or live WindowServer top layer-0 PID
-                    // instead of NSWorkspace.frontmostApplication, which freezes at the
-                    // startup app inside headless stdio MCP processes without an NSRunLoop.
-                    let front_pid = ax_focused_app_pid().or(top_layer0_pid).unwrap_or(pid);
+                    // Use live AXFocusedApplication PID when it actually owns an on-screen
+                    // layer-0 window; otherwise (e.g. windowless Siri AI left in AX focus
+                    // after Spotlight dismisses on macOS 27) fall back to WindowServer's
+                    // live top layer-0 PID.
+                    let front_pid = ax_focused_app_pid()
+                        .filter(|&fp| {
+                            list.iter().any(|d| {
+                                let l = CFDictionaryGetValue(*d, window::kCGWindowLayer.cast());
+                                !l.is_null()
+                                    && msg!(l, c"intValue", i32) == 0
+                                    && msg!(
+                                        CFDictionaryGetValue(*d, window::kCGWindowOwnerPID.cast()),
+                                        c"intValue",
+                                        i32
+                                    ) == fp
+                            })
+                        })
+                        .or(top_layer0_pid)
+                        .unwrap_or(pid);
                     if front_pid != pid {
                         return None;
                     }

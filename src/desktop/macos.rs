@@ -496,38 +496,49 @@ impl OwnedCF {
         &self,
         allow_main_fallback: bool,
     ) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
-        let app = match self
+        let resolve_app = |app: Self| -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+            app.enable_manual_accessibility();
+            let pid = app.pid()?;
+            let window = match app.required_element(c"AXFocusedWindow") {
+                Ok(w) => w,
+                Err(_) if allow_main_fallback => app.required_element(c"AXMainWindow")?,
+                Err(err) => app.required_element(c"AXMainWindow").map_err(|_| err)?,
+            };
+            if window.pid()? != pid {
+                return Err(QueryFailed);
+            }
+            let (application, window_id) = window.quartz_identity(pid)?;
+            Ok((
+                app,
+                Foreground {
+                    pid,
+                    application,
+                    window_id,
+                    window,
+                },
+            ))
+        };
+
+        // Try system AXFocusedApplication first; if it fails or points at a windowless
+        // system process (e.g. Siri AI after Spotlight dismisses on macOS 27) with no
+        // AXFocusedWindow/AXMainWindow, fall back to the live frontmost Quartz app PID
+        // without ever downgrading SecureInput/SecureField/Untrusted.
+        if let Ok(app) = self
             .copy_attribute(c"AXFocusedApplication")
             .and_then(|(status, value)| protected::ax_focused_application(status, value)?.element())
         {
-            Ok(app) => app,
-            // On macOS 27 headless worker threads, system-wide AXFocusedApplication can
-            // return kAXErrorCannotComplete (-25204) even while per-PID AX works cleanly.
-            Err(_) => {
-                let pid = screen::frontmost_app_pid_fallback().ok_or(QueryFailed)?;
-                Self::application(pid)?
+            match resolve_app(app) {
+                Ok(res) => return Ok(res),
+                Err(
+                    err @ (ProtectedEntryReason::SecureInput
+                    | ProtectedEntryReason::SecureField
+                    | ProtectedEntryReason::Untrusted),
+                ) => return Err(err),
+                Err(_) => {}
             }
-        };
-        app.enable_manual_accessibility();
-        let pid = app.pid()?;
-        let window = match app.required_element(c"AXFocusedWindow") {
-            Ok(w) => w,
-            Err(_) if allow_main_fallback => app.required_element(c"AXMainWindow")?,
-            Err(err) => app.required_element(c"AXMainWindow").map_err(|_| err)?,
-        };
-        if window.pid()? != pid {
-            return Err(QueryFailed);
         }
-        let (application, window_id) = window.quartz_identity(pid)?;
-        Ok((
-            app,
-            Foreground {
-                pid,
-                application,
-                window_id,
-                window,
-            },
-        ))
+        let pid = screen::frontmost_app_pid_fallback().ok_or(QueryFailed)?;
+        resolve_app(Self::application(pid)?)
     }
 
     fn frame(&self, can_continue: impl FnOnce() -> bool) -> Result<CGRect, ProtectedEntryReason> {
