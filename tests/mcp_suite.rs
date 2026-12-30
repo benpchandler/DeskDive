@@ -118,9 +118,10 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
             assert!(!declarations.contains(name), "MCP advertised {name}");
         }
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         for name in [
             "desktop_observe",
+            "desktop_read_page",
             "desktop_act",
             "overlay_annotate",
             "overlay_agent_note",
@@ -172,6 +173,11 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                 assert!(properties.get("return_observation").is_none());
             }
             match name {
+                "desktop_read_page" => {
+                    assert_eq!(properties["max_chars"]["type"], "integer");
+                    assert_eq!(properties["include_bounds"]["type"], "boolean");
+                    assert_eq!(properties["include_bounds"]["default"], true);
+                }
                 "desktop_observe" => {
                     assert_eq!(properties["include_image"]["type"], "boolean");
                     assert_eq!(properties["include_image"]["default"], true);
@@ -3618,4 +3624,25 @@ async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_repl
     assert!(revoke_at(&sock).expect("revoke"));
     server.await.expect("server join").expect("server ok");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn desktop_read_page_validates_schema_and_rejects_unknown_params() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            77,
+            "desktop_read_page",
+            json!({"unknown_flag": true}),
+        )],
+    )
+    .await;
+    assert_eq!(replies.len(), 1);
+    assert!(
+        replies[0].get("error").is_some(),
+        "unknown parameter must be rejected: {}",
+        replies[0]
+    );
 }

@@ -263,8 +263,14 @@ unsafe extern "C" {
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
     fn CFGetTypeID(value: CFRef) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(value: CFRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
     fn CFStringGetCString(value: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(url: CFRef) -> CFRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: CFRef, number_type: isize, out: *mut c_void) -> u8;
 }
 
 struct OwnedCF(CFRef);
@@ -377,6 +383,76 @@ impl OwnedCF {
                 .map_err(|_| QueryFailed)?;
             Ok(Some(text.to_owned()))
         }
+    }
+
+    fn cf_string_to_rust(cf_str: CFRef, max_bytes: usize) -> Option<String> {
+        unsafe {
+            if cf_str.is_null() || CFGetTypeID(cf_str) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(cf_str);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let cap = (CFStringGetMaximumSizeForEncoding(len, UTF8) as usize)
+                .saturating_add(1)
+                .min(max_bytes.max(64));
+            let mut buf = vec![0u8; cap];
+            if CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as isize,
+                UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_str()
+                .ok()
+                .map(ToOwned::to_owned)
+        }
+    }
+
+    fn long_string(&self, name: &CStr, max_bytes: usize) -> Result<Option<String>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        Ok(Self::cf_string_to_rust(value.0, max_bytes))
+    }
+
+    fn url_string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            let tid = CFGetTypeID(value.0);
+            if tid == CFURLGetTypeID() {
+                let s = CFURLGetString(value.0);
+                return Ok(Self::cf_string_to_rust(s, 4096));
+            }
+            if tid == CFStringGetTypeID() {
+                return Ok(Self::cf_string_to_rust(value.0, 4096));
+            }
+        }
+        Ok(None)
+    }
+
+    fn int_value(&self, name: &CStr) -> Result<Option<i64>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            if CFGetTypeID(value.0) != CFNumberGetTypeID() {
+                return Ok(None);
+            }
+            let mut out: i64 = 0;
+            // kCFNumberSInt64Type = 4
+            if CFNumberGetValue(value.0, 4, (&mut out as *mut i64).cast()) != 0 {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
     }
 
     fn focused_control(

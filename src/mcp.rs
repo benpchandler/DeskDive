@@ -885,7 +885,7 @@ fn tools() -> Value {
                 "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
         }});
     json!([
-        {"name":"desktop_observe","description":"Capture a HUD-free JPEG or fast accessibility (AX) tree. For ~80ms UI lookups without images, pass include_image=false. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
+        {"name":"desktop_observe","description":"Capture a HUD-free JPEG or compact accessibility (AX) tree. For reading web pages, docs, or Electron views in Safari/Chrome/Tuile without scrolling, prefer desktop_read_page (~50-200ms). For ~80ms control lookups without images, pass include_image=false. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "include_image":{"type":"boolean","default":true},
@@ -893,6 +893,11 @@ fn tools() -> Value {
                 "max_size":{"type":"array","items":positive,"minItems":2,"maxItems":2},
                 "roi":rect,
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
+            }}},
+        {"name":"desktop_read_page","description":"Fast structured/DOM page reader (~50-200ms) for Safari, Google Chrome, and Electron/native windows. Extracts live URL, title, headings, full document text (including below the fold without scrolling), clickable links (with URLs & pixel bounds), and interactive controls in one call. Never reads editable or secure password field values. Always prefer this over vision-scrolling when reading web pages or docs.","inputSchema":{
+            "type":"object","additionalProperties":false,"properties":{
+                "max_chars":{"type":"integer","minimum":200,"maximum":40000,"default":12000,"description":"Maximum characters of readable document text to return."},
+                "include_bounds":{"type":"boolean","default":true,"description":"Include screen pixel bounds on extracted links and interactive controls."}
             }}},
         {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Prefer Spotlight (Cmd+Space) and standard macOS shortcuts (Cmd+T, Cmd+N, Cmd+L, Cmd+W, Cmd+A, Tab, Return) batched in update.block (up to 6 steps) with post_action='client_managed' and return_observation=true over slow single-step clicking. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{
@@ -961,6 +966,27 @@ static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::surfaces::Tel
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::surfaces::TeleprompterState::new()));
 static MCP_BUBBLES: std::sync::LazyLock<Mutex<crate::overlay::bubbles::MessageBubbleStore>> =
     std::sync::LazyLock::new(|| Mutex::new(crate::overlay::bubbles::MessageBubbleStore::new()));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpReadPageArgs {
+    max_chars: Option<usize>,
+    include_bounds: Option<bool>,
+}
+
+async fn handle_mcp_read_page(args: Value) -> Result<Value, Value> {
+    let req: McpReadPageArgs = params(args)?;
+    let defaults = crate::desktop::semantic::page::PageReadOptions::default();
+    let opts = crate::desktop::semantic::page::PageReadOptions {
+        max_chars: req.max_chars.unwrap_or(defaults.max_chars),
+        include_bounds: req.include_bounds.unwrap_or(defaults.include_bounds),
+        timeout_ms: defaults.timeout_ms,
+    };
+    let page = crate::desktop::semantic::page::read_active_page(opts)
+        .await
+        .map_err(|err| error(-32000, err.to_string()))?;
+    Ok(tool_result(json!(page), false))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1858,6 +1884,7 @@ impl Dispatcher<'_> {
                 Ok(tool_result(data, false))
             }
             "desktop_observe" => self.observe(capture_params(args)?).await,
+            "desktop_read_page" => handle_mcp_read_page(args).await,
             "desktop_act" => self.act(params(args)?).await,
             "overlay_annotate" => self.annotate(params(args)?).await,
             "overlay_agent_note" => handle_mcp_agent_note(args),

@@ -94,10 +94,79 @@ pub(in crate::desktop) fn root(
     ))
 }
 
+pub(in crate::desktop) fn page_root(
+    screens: &[Screen],
+) -> Result<(WindowIdentity, impl crate::desktop::semantic::page::PageElement + '_), ProtectedEntryReason>
+{
+    check_trust()?;
+    let _pool = objc::Pool::new();
+    let (_, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
+    let window = identity(&focus, false)?;
+    Ok((
+        window,
+        Node {
+            element: focus.window,
+            pid: focus.pid,
+            screens,
+        },
+    ))
+}
+
 struct Node<'a> {
     element: OwnedCF,
     pid: i32,
     screens: &'a [Screen],
+}
+
+impl crate::desktop::semantic::page::PageElement for Node<'_> {
+    fn role(&self) -> Option<String> {
+        self.element.string(c"AXRole").ok().flatten()
+    }
+
+    fn is_protected(&self, role: &str) -> bool {
+        let subrole = self.element.string(c"AXSubrole");
+        protected::check_roles(
+            Some(role),
+            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
+        )
+        .is_err()
+    }
+
+    fn title(&self) -> Option<String> {
+        self.element.long_string(c"AXTitle", 2048).ok().flatten()
+    }
+
+    fn description(&self) -> Option<String> {
+        self.element
+            .long_string(c"AXDescription", 2048)
+            .ok()
+            .flatten()
+    }
+
+    fn static_text_value(&self) -> Option<String> {
+        self.element.long_string(c"AXValue", 8192).ok().flatten()
+    }
+
+    fn heading_level(&self) -> Option<u8> {
+        self.element
+            .int_value(c"AXValue")
+            .ok()
+            .flatten()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| (1..=6).contains(&v))
+    }
+
+    fn url(&self) -> Option<String> {
+        self.element.url_string(c"AXURL").ok().flatten()
+    }
+
+    fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect> {
+        Element::bounds(self, can_continue)
+    }
+
+    fn children(&self, limit: usize, can_continue: impl FnMut() -> bool) -> Vec<Self> {
+        Element::children(self, limit, can_continue).unwrap_or_default()
+    }
 }
 
 impl Element for Node<'_> {

@@ -120,6 +120,23 @@ fn evidence(
     }
 }
 
+pub(in crate::desktop) async fn read_frontmost_page(
+    opts: crate::desktop::semantic::page::PageReadOptions,
+) -> Result<crate::desktop::semantic::page::StructuredPage, DesktopError> {
+    let opts = opts.normalized();
+    native(&SNAPSHOT, HelperKind::SemanticSnapshot, move || {
+        let displays = screens()?;
+        let (window, root) = accessibility::page_root(&displays)
+            .map_err(|_| DesktopError::Unavailable("AX focused window unavailable".into()))?;
+        let app = window.app.unwrap_or_default();
+        let page = crate::desktop::semantic::page::extract_page(root, app, window.id, opts);
+        accessibility::check_trust()
+            .map_err(|_| DesktopError::Unavailable("AX protection changed".into()))?;
+        Ok(page)
+    })
+    .await
+}
+
 impl SemanticProvider for Ax {
     fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
         let origin = self.0;

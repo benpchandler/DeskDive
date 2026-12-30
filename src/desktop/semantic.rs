@@ -16,6 +16,7 @@ use crate::{
 pub mod atspi;
 #[cfg(target_os = "macos")]
 pub mod ax;
+pub mod page;
 #[cfg(target_os = "windows")]
 pub mod uia;
 
