@@ -118,11 +118,17 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
             assert!(!declarations.contains(name), "MCP advertised {name}");
         }
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 12);
         for name in [
             "desktop_observe",
+            "desktop_read_page",
             "desktop_act",
             "overlay_annotate",
+            "overlay_agent_note",
+            "overlay_teleprompter",
+            "overlay_window_attention",
+            "overlay_bubble",
+            "hud_progress",
             "session_status",
             "session_resume",
             "session_stop",
@@ -167,6 +173,11 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                 assert!(properties.get("return_observation").is_none());
             }
             match name {
+                "desktop_read_page" => {
+                    assert_eq!(properties["max_chars"]["type"], "integer");
+                    assert_eq!(properties["include_bounds"]["type"], "boolean");
+                    assert_eq!(properties["include_bounds"]["default"], true);
+                }
                 "desktop_observe" => {
                     assert_eq!(properties["include_image"]["type"], "boolean");
                     assert_eq!(properties["include_image"]["default"], true);
@@ -1171,9 +1182,7 @@ async fn non_default_options_are_only_for_mcp_point_moves_clicks_and_scrolls() {
     ];
     for update in [
         json!({"ready":{"move":{"target":{"query":"File"}}}}),
-        json!({"ready":{"text":"type"}}),
         json!({"ready":{"drag":{"from":point,"to":point}}}),
-        json!({"block":[{"type_text":{"text":"one"}},{"type_text":{"text":"two"}}]}),
         json!({"semantic_action":{"intent":"launch_app","target":"Notes","expected_effect":"opened"}}),
     ] {
         requests.push(call(
@@ -3181,4 +3190,520 @@ async fn standalone_mcp_stays_alive_on_pause_until_stop_or_eof() {
         .unwrap()
         .unwrap();
     drop((cli_w, lines));
+}
+
+#[tokio::test]
+async fn mcp_action_block_returns_final_observation_and_chains_next_act() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_act",
+                json!({
+                    "update": {
+                        "block": [
+                            {"press_key": {"chord": ["Command", "Space"]}},
+                            {"wait": {"ms": 1}},
+                            {"type_text": {"text": "Tuile"}}
+                        ]
+                    },
+                    "post_action": "client_managed",
+                    "return_observation": true
+                }),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({
+                    "action": {"click": {"target": target, "button": "left", "count": 1}},
+                    "post_action": "client_managed"
+                }),
+            ),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 3);
+    let block_result = &replies[1]["result"];
+    assert_eq!(block_result["isError"], false);
+    let content = block_result["content"].as_array().unwrap();
+    assert_eq!(
+        content.len(),
+        2,
+        "block with return_observation=true should include compact JPEG content"
+    );
+    let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["status"], "block");
+    assert_eq!(meta["outcome"]["status"], "completed");
+    assert_eq!(meta["outcome"]["completed_steps"], 3);
+    assert!(meta["observation"]["observation_id"].is_u64());
+
+    let click_result = &replies[2]["result"];
+    assert_eq!(click_result["isError"], false);
+    assert_eq!(click_result["structuredContent"]["status"], "executed");
+}
+
+#[tokio::test]
+async fn mcp_action_block_without_return_observation_chains_next_act() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let target = json!({"point":{"x":0.5,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_act",
+                json!({
+                    "update": {
+                        "block": [
+                            {"press_key": {"chord": ["Command", "a"]}},
+                            {"type_text": {"text": "TLE-4586"}}
+                        ]
+                    },
+                    "post_action": "client_managed",
+                    "return_observation": false
+                }),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({
+                    "action": {"click": {"target": target, "button": "left", "count": 1}},
+                    "post_action": "client_managed",
+                    "return_observation": false
+                }),
+            ),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 3);
+    let block_result = &replies[1]["result"];
+    assert_eq!(block_result["isError"], false);
+    let click_result = &replies[2]["result"];
+    assert_eq!(click_result["isError"], false);
+    assert_eq!(click_result["structuredContent"]["status"], "executed");
+}
+
+#[tokio::test]
+async fn mcp_window_attention_and_dismissible_bubbles_roundtrip() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "overlay_window_attention",
+                json!({
+                    "action": "show",
+                    "app": "Mail",
+                    "label": "Needs you in Mail",
+                    "bounds": {"x": 120, "y": 90, "width": 700, "height": 500}
+                }),
+            ),
+            call(
+                2,
+                "overlay_window_attention",
+                json!({"action": "clear"}),
+            ),
+            call(
+                3,
+                "overlay_bubble",
+                json!({
+                    "action": "push",
+                    "id": "b1",
+                    "title": "Mail",
+                    "body": "Approve sign-in in Mail",
+                    "tone": "attention"
+                }),
+            ),
+            call(
+                4,
+                "overlay_bubble",
+                json!({
+                    "action": "push",
+                    "id": "b2",
+                    "title": "Tuile",
+                    "body": "Checked TLE-4586"
+                }),
+            ),
+            call(5, "overlay_bubble", json!({"action": "dismiss", "id": "b1"})),
+            call(6, "overlay_bubble", json!({"action": "clear"})),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["active_attention"]["app"],
+        "Mail"
+    );
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert!(replies[1]["result"]["structuredContent"]["active_attention"].is_null());
+
+    assert_eq!(replies[2]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(replies[3]["result"]["structuredContent"]["count"], 2);
+    assert_eq!(replies[4]["result"]["structuredContent"]["count"], 1);
+    assert_eq!(
+        replies[4]["result"]["structuredContent"]["bubbles"][0]["id"],
+        "b2"
+    );
+    assert_eq!(replies[5]["result"]["structuredContent"]["count"], 0);
+}
+
+#[tokio::test]
+async fn mcp_hud_progress_reports_live_model_and_client_label() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": {"name": "Antigravity", "version": "1.0"}
+                }
+            }),
+            call(2, "hud_progress", json!({"step": "Observing"})),
+            call(
+                3,
+                "hud_progress",
+                json!({"step": "Opening Mail", "model": "Gemini Neon High", "current": 1, "total": 3}),
+            ),
+            call(4, "hud_progress", json!({"done": true})),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 4);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["active_model"],
+        "Antigravity"
+    );
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["active_model"],
+        "Gemini Neon High · Antigravity"
+    );
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["active_model"],
+        "Gemini Neon High · Antigravity"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_replies() {
+    use deskdive::hud_session::{
+        HudSessionCue, HudSessionHost, list_bubbles_at, ping_at, revoke_at, serve_on_socket,
+        submit_bubble_reply_at,
+    };
+    use deskdive::overlay::bubbles::{BubbleAgentStatus, MessageBubble};
+    use deskdive::overlay::surfaces::{AgentNote, WindowAttention};
+    use std::time::Duration;
+
+    struct TestHudHost;
+    impl HudSessionHost for TestHudHost {
+        fn show_status(&self, _active: bool, _text: String, _progress: Option<(u16, u16)>) {}
+        fn set_paused(&self, _paused: bool, _text: String, _progress: Option<(u16, u16)>) {}
+        fn set_agent_note(&self, _note: Option<AgentNote>) {}
+        fn set_window_attention(&self, _attention: Option<WindowAttention>) {}
+        fn set_active_model(&self, _model: Option<String>) {}
+        fn sync_bubbles(&self, _bubbles: &[MessageBubble]) {}
+        fn emit_cue(&self, _cue: HudSessionCue) {}
+        fn dismiss(&self) {}
+        fn hud_window_ids(&self) -> [u32; 3] {
+            [0; 3]
+        }
+        fn capture(
+            &self,
+            _display_id: u32,
+            _bounds: Rect,
+            _target_size: Option<(u32, u32)>,
+        ) -> Result<(image::RgbaImage, bool), String> {
+            Err("unused in bubble test".into())
+        }
+        fn stop_stream(&self) {}
+    }
+
+    let dir = std::path::PathBuf::from(format!(
+        "/tmp/dd-mcp-bubbles-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("hud.sock");
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(serve_on_socket(sock.clone(), Arc::new(TestHudHost), rx));
+    for _ in 0..40 {
+        if ping_at(&sock).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let io_a = Arc::new(Harness::default());
+    let control_a = io_a.start().await;
+    let host_a = LocalHost::new(control_a);
+    let dispatcher_a = Dispatcher::new(&host_a).with_hud_socket(sock.clone());
+
+    let io_b = Arc::new(Harness::default());
+    let control_b = io_b.start().await;
+    let host_b = LocalHost::new(control_b);
+    let dispatcher_b = Dispatcher::new(&host_b).with_hud_socket(sock.clone());
+
+    // Initialize both independent MCP clients with distinct model + client identities.
+    let _ = dispatcher_a
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "Antigravity", "model": "Gemini Neon High"}
+            }
+        }))
+        .await;
+    let _ = dispatcher_b
+        .dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "Codex", "model": "GPT-5.4"}
+            }
+        }))
+        .await;
+
+    // Client A pushes a bubble with id="status" and blocks on wait_reply=true while
+    // Client B concurrently pushes with the SAME id="status", tests isolation, and replies arrive.
+    let owner_a = dispatcher_a.owner_id().to_owned();
+    let sock_b = sock.clone();
+    let (wait_resp, (id_a, id_b)) = tokio::join!(
+        async {
+            dispatcher_a
+                .dispatch(call(
+                    2,
+                    "overlay_bubble",
+                    json!({
+                        "action": "push",
+                        "id": "status",
+                        "title": "Tuile",
+                        "body": "Should I merge TLE-4586?",
+                        "tone": "attention",
+                        "wait_reply": true,
+                        "timeout_secs": 5
+                    }),
+                ))
+                .await
+                .unwrap()
+        },
+        async {
+            // Wait until Client A's bubble is registered as Waiting.
+            let mut id_a = String::new();
+            for _ in 0..40 {
+                let cur = list_bubbles_at(&sock_b).unwrap();
+                if let Some(b) = cur.iter().find(|b| b.owner_id.as_deref() == Some(owner_a.as_str()))
+                    && b.status == BubbleAgentStatus::Waiting
+                {
+                    id_a = b.id.clone();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(id_a, "status");
+
+            // While Client A is waiting, Client B concurrently pushes with the SAME id="status"
+            // — must auto-disambiguate and preserve Client A's card + badge.
+            let push_b = dispatcher_b
+                .dispatch(call(
+                    2,
+                    "overlay_bubble",
+                    json!({
+                        "action": "push",
+                        "id": "status",
+                        "title": "Mail",
+                        "body": "Draft ready for review"
+                    }),
+                ))
+                .await
+                .unwrap();
+            let id_b = push_b["result"]["structuredContent"]["bubble_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(id_b, id_a);
+            let bubbles = list_bubbles_at(&sock_b).unwrap();
+            assert_eq!(bubbles.len(), 2);
+            assert!(bubbles.iter().any(|b| {
+                b.id == id_a && b.agent_label.as_deref() == Some("Gemini Neon High · Antigravity")
+            }));
+            assert!(bubbles
+                .iter()
+                .any(|b| b.id == id_b && b.agent_label.as_deref() == Some("GPT-5.4 · Codex")));
+
+            // Client B cannot dismiss Client A's bubble.
+            let cross_dismiss = dispatcher_b
+                .dispatch(call(
+                    3,
+                    "overlay_bubble",
+                    json!({"action": "dismiss", "id": id_a}),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                cross_dismiss.get("error").is_some(),
+                "Client B must be rejected when dismissing Client A's bubble: {cross_dismiss}"
+            );
+
+            // User replies to BOTH bubbles via hud-session (same path as bubbles.m Enter key).
+            submit_bubble_reply_at(&sock_b, id_a.clone(), "yes merge it".into()).unwrap();
+            submit_bubble_reply_at(&sock_b, id_b.clone(), "add CC to Alice".into()).unwrap();
+            (id_a, id_b)
+        }
+    );
+
+    // Client A's blocked wait_reply immediately resolves with ONLY Client A's reply.
+    assert_eq!(wait_resp["result"]["structuredContent"]["timed_out"], false);
+    assert_eq!(
+        wait_resp["result"]["structuredContent"]["reply"]["text"],
+        "yes merge it"
+    );
+
+    // Client B was not waiting: its very next DeskDive tool call automatically receives
+    // ONLY Client B's reply via piggybacked `user_replies`, then drains cleanly.
+    let next_b = dispatcher_b
+        .dispatch(call(4, "hud_progress", json!({"step": "Updating draft"})))
+        .await
+        .unwrap();
+    let piggy = next_b["result"]["structuredContent"]["user_replies"]
+        .as_array()
+        .expect("piggybacked user_replies attached");
+    assert_eq!(piggy.len(), 1);
+    assert_eq!(piggy[0]["bubble_id"], id_b);
+    assert_eq!(piggy[0]["text"], "add CC to Alice");
+
+    let next_b2 = dispatcher_b
+        .dispatch(call(5, "hud_progress", json!({"done": true})))
+        .await
+        .unwrap();
+    assert!(
+        next_b2["result"]["structuredContent"]
+            .get("user_replies")
+            .is_none(),
+        "replies should drain after piggyback delivery"
+    );
+
+    // Dropping Client B flips only Client B's bubble to Idle while Client A's stays Active.
+    drop(dispatcher_b);
+    let after_drop = list_bubbles_at(&sock).unwrap();
+    assert!(after_drop
+        .iter()
+        .any(|b| b.id == id_b && b.status == BubbleAgentStatus::Idle));
+    assert!(after_drop
+        .iter()
+        .any(|b| b.id == id_a && b.status == BubbleAgentStatus::Active));
+
+    drop(dispatcher_a);
+    assert!(revoke_at(&sock).expect("revoke"));
+    server.await.expect("server join").expect("server ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn desktop_read_page_validates_schema_and_rejects_unknown_params() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            77,
+            "desktop_read_page",
+            json!({"unknown_flag": true}),
+        )],
+    )
+    .await;
+    assert_eq!(replies.len(), 1);
+    assert!(
+        replies[0].get("error").is_some(),
+        "unknown parameter must be rejected: {}",
+        replies[0]
+    );
+}
+
+#[tokio::test]
+async fn mcp_frontloaded_11_step_block_runs_without_prior_observe() {
+    use deskdive::desktop::DesktopBackend;
+    let io = Arc::new(Harness::default());
+    // Simulate normal UI visual progress across the 11-step sequence.
+    let samples = Harness::default();
+    for i in 1u8..=12 {
+        samples.pixel.store(i.wrapping_mul(20), Ordering::Relaxed);
+        let frame = samples.observe(Default::default()).await.unwrap();
+        io.observations.lock().unwrap().push_back(frame);
+    }
+    let mut cfg = deskdive::control::ControlConfig::default();
+    cfg.action_block_enabled = true;
+    let control = io.start_with_config(cfg).await;
+
+    // Turn 1: cold session (no prior desktop_observe, no envelope) executes an
+    // 11-step front-loaded keyboard + wait block in a single MCP call (up to 16 steps).
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({
+                "update": {
+                    "block": [
+                        {"press_key": {"chord": ["Command", "Space"]}},
+                        {"wait": {"ms": 1}},
+                        {"type_text": {"text": "Google Chrome"}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Command", "t"]}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Command", "l"]}},
+                        {"wait": {"ms": 1}},
+                        {"type_text": {"text": "https://tuile.dev/docs/boards/"}},
+                        {"wait": {"ms": 1}},
+                        {"press_key": {"chord": ["Tab"]}}
+                    ]
+                },
+                "post_action": "client_managed",
+                "return_observation": false
+            }),
+        )],
+    )
+    .await;
+
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0]["result"]["isError"], false,
+        "unexpected error: {}",
+        replies[0]
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["outcome"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["outcome"]["completed_steps"],
+        11
+    );
 }

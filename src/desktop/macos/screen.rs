@@ -168,6 +168,64 @@ unsafe extern "C" {
         generation: u64,
         failed_display: *mut u32,
     ) -> i64;
+    fn dd_stream_try_capture(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        excluded_ids: *const u32,
+        excluded_count: usize,
+        generation: u64,
+        rgba_out: *mut u8,
+        rgba_len: usize,
+    ) -> i32;
+    fn dd_stream_stop();
+}
+
+static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+pub(crate) fn set_resident_hud_canvas(pid: u32, canvas_window_id: u32) {
+    if pid != 0
+        && canvas_window_id != 0
+        && let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock()
+    {
+        *slot = Some((pid, canvas_window_id));
+    }
+}
+
+pub(crate) fn clear_resident_hud_canvas() {
+    if let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock() {
+        *slot = None;
+    }
+}
+
+pub(crate) fn current_hud_window_ids() -> [u32; 3] {
+    HUD.lock()
+        .ok()
+        .and_then(|hud| hud.snapshot().map(|(ids, _)| ids))
+        .unwrap_or([0; 3])
+}
+
+pub(crate) fn stop_resident_stream() {
+    unsafe { dd_stream_stop() };
+}
+
+fn is_resident_hud_canvas(pid: i32, id: u32) -> bool {
+    pid > 0
+        && id != 0
+        && RESIDENT_HUD_CANVAS
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|(rpid, rid)| rpid == pid as u32 && rid == id)
+}
+
+fn is_resident_hud_pid(pid: i32) -> bool {
+    pid > 0
+        && RESIDENT_HUD_CANVAS
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|(rpid, _)| rpid == pid as u32)
 }
 
 use super::filter::{FilterCacheState, active_ids};
@@ -239,6 +297,121 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
 }
 
 pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, None)
+}
+
+pub(super) fn capture_scaled(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: (u32, u32),
+) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, Some(target_size))
+}
+
+fn is_sck_recoverable(err: &DesktopError) -> bool {
+    matches!(
+        err,
+        DesktopError::Backend(msg) if msg.contains("error 60") || msg.contains("error 4097")
+    )
+}
+
+/// Silent last-resort macOS display capture via `/usr/sbin/screencapture -x` when
+/// ScreenCaptureKit times out (`error 60`). Never flashes UI or writes to Desktop.
+fn screencapture_cli_fallback(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<RgbaImage, DesktopError> {
+    let single = screens
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.pixels == bounds)
+        .ok_or_else(|| {
+            DesktopError::Backend("ScreenCaptureKit timeout fallback only supports single display".into())
+        })?;
+    let display_idx = single.0 + 1; // screencapture -D is 1-based
+    let tmp = std::env::temp_dir().join(format!(
+        "deskdive-fb-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp.clone());
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-D", &display_idx.to_string()])
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| DesktopError::Backend(format!("screencapture fallback failed: {e}")))?;
+    if !status.success() {
+        return Err(DesktopError::Backend(format!(
+            "screencapture fallback exited with {status}"
+        )));
+    }
+    let img = image::open(&tmp)
+        .map_err(|e| DesktopError::Backend(format!("screencapture decode failed: {e}")))?
+        .to_rgba8();
+    let img = if let Some((tw, th)) = target_size
+        && tw > 0
+        && th > 0
+        && (tw != img.width() || th != img.height())
+    {
+        image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle)
+    } else if img.width() != bounds.width || img.height() != bounds.height {
+        image::imageops::resize(
+            &img,
+            bounds.width,
+            bounds.height,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    Ok(img)
+}
+
+fn capture_displays_with_recovery(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+    excluded: [u32; 3],
+    generation: u64,
+    use_stream: bool,
+    check_access: impl Fn() -> Result<(), DesktopError>,
+) -> Result<RgbaImage, DesktopError> {
+    match capture_displays(screens, bounds, target_size, excluded, generation, use_stream) {
+        Ok(frame) => Ok(frame),
+        Err(err) => {
+            check_access()?;
+            if !is_sck_recoverable(&err) {
+                return Err(err);
+            }
+            // Stop any conflicting resident SCStream and fall back cleanly without restarting it.
+            unsafe { dd_stream_stop() };
+            if let Ok(fb) = screencapture_cli_fallback(screens, bounds, target_size) {
+                return Ok(fb);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            capture_displays(screens, bounds, target_size, excluded, generation, false)
+        }
+    }
+}
+
+fn capture_inner(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
     let before =
@@ -246,11 +419,16 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame = capture_displays(screens, bounds, excluded, generation).or_else(|error| {
-        // Access can be revoked while the native batch is in flight.
-        check_access()?;
-        Err(error)
-    })?;
+    // One-shot capture inside MCP/CLI processes avoids competing with hud-session's SCStream.
+    let frame = capture_displays_with_recovery(
+        screens,
+        bounds,
+        target_size,
+        excluded,
+        generation,
+        false,
+        check_access,
+    )?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
@@ -259,16 +437,182 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
     Ok(frame)
 }
 
+/// Capture on behalf of a resident hud-session process, returning (image, warm_stream).
+/// Excludes this process's own HUD windows and reuses the resident ScreenCaptureKit stream
+/// when available, waiting briefly on cold start instead of colliding with one-shot SCK.
+pub(crate) fn capture_for_hud_session(
+    display_id: u32,
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<(RgbaImage, bool), DesktopError> {
+    let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
+    check_access()?;
+    let displays = screens()?;
+    // On cold HUD startup (e.g. creating the active edge-border window concurrently with
+    // the first observe), the HUD window set can settle mid-capture. Retry once with the
+    // settled exclusion set inside hud-session instead of failing back to the MCP process.
+    for hud_retry in 0..2 {
+        let before = HUD
+            .lock()
+            .unwrap()
+            .snapshot()
+            .ok_or_else(|| {
+                DesktopError::Backend("HUD window IDs unavailable for capture".into())
+            })?;
+        let (excluded, generation) = before;
+        let mut warm = false;
+        let frame = {
+            let single = displays
+                .iter()
+                .find(|s| s.id == display_id && s.pixels == bounds);
+            let fast = if unsafe { dd_has_screenshots() }
+                && let Some(single) = single
+            {
+                let (tw, th) = target_size
+                    .filter(|&(w, h)| w > 0 && h > 0 && (w < bounds.width || h < bounds.height))
+                    .unwrap_or((bounds.width, bounds.height));
+                let (ids, count) = active_ids(excluded);
+                let byte_len = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+                let mut buf = vec![0u8; byte_len];
+                let mut captured = None;
+                // First try is immediate when warm; if cold-starting or resizing (rc == 1),
+                // wait up to ~625ms for the first SCStream frame so we warm the stream once
+                // instead of tearing it down and colliding with one-shot SCK.
+                for attempt in 0..25 {
+                    let rc = unsafe {
+                        dd_stream_try_capture(
+                            single.id,
+                            tw,
+                            th,
+                            ids.as_ptr(),
+                            count,
+                            generation,
+                            buf.as_mut_ptr(),
+                            buf.len(),
+                        )
+                    };
+                    if rc == 0 {
+                        if let Some(img) = RgbaImage::from_raw(tw, th, buf) {
+                            warm = attempt == 0;
+                            captured = Some(img);
+                        }
+                        break;
+                    }
+                    if rc < 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                captured
+            } else {
+                None
+            };
+            match fast {
+                Some(img) => img,
+                None => {
+                    // Stop any in-flight stream and fall back to one-shot SCK without restarting it.
+                    unsafe { dd_stream_stop() };
+                    capture_displays_with_recovery(
+                        &displays,
+                        bounds,
+                        target_size,
+                        excluded,
+                        generation,
+                        false,
+                        check_access,
+                    )?
+                }
+            }
+        };
+        if HUD.lock().unwrap().post_capture_covered(before) {
+            return Ok((frame, warm));
+        }
+        if hud_retry == 0 {
+            continue;
+        }
+    }
+    Err(DesktopError::Backend(
+        "HUD windows changed during capture".into(),
+    ))
+}
+
 fn capture_displays(
     screens: &[Screen],
     bounds: Rect,
+    target_size: Option<(u32, u32)>,
     excluded: [u32; 3],
     generation: u64,
+    use_stream: bool,
 ) -> Result<RgbaImage, DesktopError> {
     let selected = screens
         .iter()
         .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
     if unsafe { dd_has_screenshots() } {
+        // Fast path: resident SCStream latest-frame buffer for single-display capture.
+        if use_stream {
+            let mut iter = selected.clone();
+            if let (Some(single), None) = (iter.next(), iter.next())
+                && single.pixels == bounds
+            {
+                let (tw, th) = target_size
+                    .filter(|&(w, h)| w > 0 && h > 0 && (w < bounds.width || h < bounds.height))
+                    .unwrap_or((bounds.width, bounds.height));
+                let (ids, count) = active_ids(excluded);
+                let byte_len = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+                let mut buf = vec![0u8; byte_len];
+                let rc = unsafe {
+                    dd_stream_try_capture(
+                        single.id,
+                        tw,
+                        th,
+                        ids.as_ptr(),
+                        count,
+                        generation,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                if rc == 0
+                    && let Some(img) = RgbaImage::from_raw(tw, th, buf)
+                {
+                    return Ok(img);
+                }
+            }
+        }
+        if let Some((tw, th)) = target_size
+            && tw > 0
+            && th > 0
+            && (tw < bounds.width || th < bounds.height)
+        {
+            let mut iter = selected.clone();
+            if let (Some(single), None) = (iter.next(), iter.next())
+                && single.pixels == bounds
+            {
+                let mut request = Screenshot {
+                    display: single.id,
+                    width: tw,
+                    height: th,
+                    image: None,
+                };
+                screenshots(std::slice::from_mut(&mut request), excluded, generation)?;
+                let image = request.take_image().ok_or_else(|| {
+                    DesktopError::Backend(format!("Missing ScreenCaptureKit display {}", single.id))
+                })?;
+                if image.width() != tw as usize || image.height() != th as usize {
+                    return Err(DesktopError::Backend(format!(
+                        "ScreenCaptureKit display {} changed size during capture",
+                        single.id
+                    )));
+                }
+                let out_bounds = Rect {
+                    x: 0,
+                    y: 0,
+                    width: tw,
+                    height: th,
+                };
+                return compose(out_bounds, [Ok((out_bounds, image))]);
+            }
+        }
         let mut targets = selected.clone().map(Screenshot::new);
         let mut first = targets.next();
         let mut batch;
@@ -392,6 +736,230 @@ pub(super) fn bundle_id(pid: i32) -> Option<String> {
     }
 }
 
+pub(crate) fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    let _pool = Pool::new();
+    bundle_id(pid)
+}
+
+pub(crate) fn localized_name_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let _pool = Pool::new();
+    unsafe {
+        let app = msg!(class(c"NSRunningApplication"), c"runningApplicationWithProcessIdentifier:", objc::Id, i32 => pid);
+        if app.is_null() || msg!(app, c"processIdentifier", i32) != pid {
+            return None;
+        }
+        let name = msg!(app, c"localizedName", objc::Id);
+        let text = msg!(name, c"UTF8String", *const c_char);
+        if text.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(text).to_str().ok()?.trim();
+        (!s.is_empty()).then(|| s.to_owned())
+    }
+}
+
+pub(crate) fn frontmost_app_pid() -> Option<i32> {
+    let _pool = Pool::new();
+    unsafe {
+        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
+        if workspace.is_null() {
+            return None;
+        }
+        let front = msg!(workspace, c"frontmostApplication", objc::Id);
+        if front.is_null() {
+            return None;
+        }
+        let pid = msg!(front, c"processIdentifier", i32);
+        (pid > 0).then_some(pid)
+    }
+}
+
+/// Topmost non-click-through window owner under a Quartz point, using the same
+/// occluder rules as `front_window` so both agree on click delivery.
+pub(crate) fn owner_under_point(
+    screens: &[Screen],
+    point: CGPoint,
+) -> Option<crate::control::pin::WindowOwner> {
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() {
+                return None;
+            }
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            if !rect.contains(&point) {
+                continue;
+            }
+            let layer = msg!(layer_ref, c"intValue", i32);
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if layer != 0 {
+                let own_canvas = id != 0
+                    && pid > 0
+                    && pid as u32 == std::process::id()
+                    && HUD
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.snapshot())
+                        .is_some_and(|(ids, _)| ids[0] == id);
+                if own_canvas
+                    || is_resident_hud_canvas(pid, id)
+                    || allowlisted_overlay(*dict, screens, pid, id)
+                {
+                    continue;
+                }
+            }
+            if pid <= 0 || id == 0 {
+                return None;
+            }
+            let owner_name = {
+                let text = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+            };
+            let is_deskdive_hud = pid as u32 == std::process::id() || is_resident_hud_pid(pid);
+            return Some(crate::control::pin::WindowOwner {
+                pid,
+                window_id: id,
+                layer,
+                owner_name,
+                bundle_id: bundle_id(pid),
+                is_deskdive_hud,
+            });
+        }
+    }
+    None
+}
+
+/// Frontmost visible layer-0 window owner for keyboard cross-check.
+pub(crate) fn frontmost_window_owner_live() -> Option<crate::control::pin::WindowOwner> {
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() {
+                return None;
+            }
+            let layer = msg!(layer_ref, c"intValue", i32);
+            if layer != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if pid <= 0 || id == 0 || window_rect(*dict).is_none() {
+                continue;
+            }
+            let owner_name = {
+                let text = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+            };
+            let is_deskdive_hud = pid as u32 == std::process::id() || is_resident_hud_pid(pid);
+            return Some(crate::control::pin::WindowOwner {
+                pid,
+                window_id: id,
+                layer,
+                owner_name,
+                bundle_id: bundle_id(pid),
+                is_deskdive_hud,
+            });
+        }
+    }
+    None
+}
+
+/// Live window bounds for currently pinned processes (used in desktop_observe metadata).
+pub(crate) fn live_pinned_window_bounds() -> Vec<crate::control::pin::PinnedWindowBounds> {
+    let Some(pin) = crate::control::pin::active() else {
+        return Vec::new();
+    };
+    let Ok(displays) = screens() else {
+        return Vec::new();
+    };
+    let _pool = Pool::new();
+    let Some(list) = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer_ref = value(window::kCGWindowLayer.cast());
+            if layer_ref.is_null() || msg!(layer_ref, c"intValue", i32) != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let id = msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            );
+            if pid <= 0 || id == 0 {
+                continue;
+            }
+            if crate::control::pin::check_live_pid(pid).is_err() {
+                continue;
+            }
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            let Some(bounds) = pixel_bounds(&displays, rect) else {
+                continue;
+            };
+            let pinned_info = pin.procs().iter().find(|p| p.pid == pid);
+            let bundle = pinned_info
+                .map(|p| p.bundle_id.clone())
+                .or_else(|| bundle_id(pid))
+                .unwrap_or_default();
+            let app_name = pinned_info
+                .map(|p| p.app_name.clone())
+                .or_else(|| localized_name_for_pid(pid))
+                .unwrap_or_else(|| format!("pid-{pid}"));
+            out.push(crate::control::pin::PinnedWindowBounds {
+                pid,
+                window_id: id,
+                bundle_id: bundle,
+                app_name,
+                bounds,
+            });
+        }
+    }
+    out
+}
+
 fn window_rect(dict: CFRef) -> Option<CGRect> {
     unsafe {
         let value = CFDictionaryGetValue(dict, window::kCGWindowBounds.cast());
@@ -483,6 +1051,99 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     coverage
 }
 
+// Opt-in click-through overlay allowlist: bundle_id:WindowName per line in
+// ~/.config/deskdive/overlay-allowlist.txt, or DESKDIVE_OVERLAY_ALLOWLIST
+// (newline-separated) which overrides the file. Missing or unreadable means
+// empty, which keeps the upstream fail-closed behavior.
+fn parse_overlay_allowlist(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let (bundle, name) = line.split_once(':')?;
+            (!bundle.is_empty() && !name.is_empty()).then(|| (bundle.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+fn overlay_allowlist() -> Vec<(String, String)> {
+    if let Some(env) = std::env::var_os("DESKDIVE_OVERLAY_ALLOWLIST") {
+        return parse_overlay_allowlist(&env.to_string_lossy());
+    }
+    std::env::var_os("HOME")
+        .and_then(|home| {
+            std::fs::read_to_string(
+                std::path::Path::new(&home).join(".config/deskdive/overlay-allowlist.txt"),
+            )
+            .ok()
+        })
+        .map(|text| parse_overlay_allowlist(&text))
+        .unwrap_or_default()
+}
+
+fn covers_display(rect: CGRect, display: CGRect) -> bool {
+    const TOLERANCE: f64 = 2.0;
+    (rect.origin.x - display.origin.x).abs() <= TOLERANCE
+        && (rect.origin.y - display.origin.y).abs() <= TOLERANCE
+        && (rect.size.width - display.size.width).abs() <= TOLERANCE
+        && (rect.size.height - display.size.height).abs() <= TOLERANCE
+}
+
+// Pure decision: skip only when pid/id are valid, the exact (bundle, name)
+// pair is allowlisted, and the window matches a display's full point bounds.
+fn overlay_skippable(
+    allowlist: &[(String, String)],
+    bundle: Option<&str>,
+    name: Option<&str>,
+    pid: i32,
+    id: u32,
+    rect: CGRect,
+    displays: &[CGRect],
+) -> bool {
+    if allowlist.is_empty() || pid <= 0 || id == 0 {
+        return false;
+    }
+    let (Some(bundle), Some(name)) = (bundle, name) else {
+        return false;
+    };
+    if bundle.is_empty() || name.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|(b, n)| b == bundle && n == name)
+        && displays.iter().any(|d| covers_display(rect, *d))
+}
+
+fn allowlisted_overlay(dict: CFRef, screens: &[Screen], pid: i32, id: u32) -> bool {
+    let allowlist = overlay_allowlist();
+    if allowlist.is_empty() || pid <= 0 || id == 0 {
+        return false;
+    }
+    let Some(rect) = window_rect(dict) else {
+        return false;
+    };
+    let name = unsafe {
+        let text = msg!(
+            CFDictionaryGetValue(dict, window::kCGWindowName.cast()),
+            c"UTF8String",
+            *const c_char
+        );
+        (!text.is_null())
+            .then(|| CStr::from_ptr(text).to_str().ok())
+            .flatten()
+    };
+    let bundle = bundle_id(pid);
+    let displays: Vec<CGRect> = screens.iter().map(|s| s.points).collect();
+    overlay_skippable(
+        &allowlist,
+        bundle.as_deref(),
+        name,
+        pid,
+        id,
+        rect,
+        &displays,
+    )
+}
+
 // Ordinary capture samples Quartz ordering only. NSWorkspace may be stale on a
 // capture worker, and AXFocusedApplication can hang even with a messaging timeout.
 // AX focus checks run on the independent entry worker. Recording separately polls
@@ -494,6 +1155,432 @@ pub(super) fn active_window(
     front_window(screens, apps, None, true)
 }
 
+/// Find the frontmost visible standard (`layer == 0`) window matching `app_query`
+/// (exact case-insensitive owner name first, then substring match) and return
+/// `(owner_name, backing_pixel_bounds)`. Used by window-level attention outlines.
+pub(crate) fn find_window_bounds_by_app(app_query: &str) -> Option<(String, Rect)> {
+    let needle = app_query.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let displays = screens().ok()?;
+    let _pool = Pool::new();
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let mut partial_match: Option<(String, Rect)> = None;
+    let needle_lower = needle.to_ascii_lowercase();
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            let layer = value(window::kCGWindowLayer.cast());
+            if layer.is_null() || msg!(layer, c"intValue", i32) != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            if pid <= 0 || is_resident_hud_pid(pid) || pid as u32 == std::process::id() {
+                continue;
+            }
+            let owner_ptr = msg!(value(window::kCGWindowOwnerName.cast()), c"UTF8String", *const c_char);
+            if owner_ptr.is_null() {
+                continue;
+            }
+            let owner = CStr::from_ptr(owner_ptr).to_string_lossy().into_owned();
+            let Some(rect) = window_rect(*dict) else {
+                continue;
+            };
+            if rect.size.width < 20.0 || rect.size.height < 20.0 {
+                continue;
+            }
+            let Some(bounds) = pixel_bounds(&displays, rect) else {
+                continue;
+            };
+            if bounds.width < 20 || bounds.height < 20 {
+                continue;
+            }
+            if owner.eq_ignore_ascii_case(needle) {
+                return Some((owner, bounds));
+            }
+            if partial_match.is_none() && owner.to_ascii_lowercase().contains(&needle_lower) {
+                partial_match = Some((owner, bounds));
+            }
+        }
+    }
+    partial_match
+}
+
+/// Auth, security, and lock-screen system UI bundles that must never be treated as
+/// interactive elevated launchers in `front_window`.
+const ELEVATED_SECURITY_BUNDLES: &[&str] = &[
+    "com.apple.SecurityAgent",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.AuthKitUI",
+    "com.apple.authorizationhost",
+    "com.apple.loginwindow",
+    "com.apple.keychainaccess",
+    "com.apple.CoreServicesUIAgent",
+    "com.apple.UserNotificationCenter",
+];
+
+fn is_elevated_security_bundle(bundle: Option<&str>) -> bool {
+    bundle.is_some_and(|b| {
+        ELEVATED_SECURITY_BUNDLES
+            .iter()
+            .any(|denied| denied.eq_ignore_ascii_case(b))
+    })
+}
+
+/// Bounded-timeout Accessibility hit-test at global point `p` (logical display points).
+/// Returns the owning PID that macOS actually routes clicks to at `p`, or `None` on
+/// error/timeout so callers fail closed.
+fn ax_hit_pid_at(p: CGPoint) -> Option<i32> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyElementAtPosition(
+            application: CFRef,
+            x: f32,
+            y: f32,
+            element: *mut CFRef,
+        ) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let mut hit: CFRef = std::ptr::null();
+        if AXUIElementCopyElementAtPosition(sys.0, p.x as f32, p.y as f32, &mut hit) != 0
+            || hit.is_null()
+        {
+            return None;
+        }
+        let hit = AxRef(hit);
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(hit.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
+/// Live Accessibility query for the currently focused application's PID.
+/// Unlike `NSWorkspace.sharedWorkspace.frontmostApplication`, this is never stale on
+/// Tokio worker threads or in processes without an active AppKit window loop.
+fn ax_focused_app_pid() -> Option<i32> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFStringCreateWithCString(
+            allocator: CFRef,
+            bytes: *const c_char,
+            encoding: u32,
+        ) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    const UTF8: u32 = 0x08000100;
+    const NO_VALUE: i32 = -25212;
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let key = CFStringCreateWithCString(std::ptr::null(), c"AXFocusedApplication".as_ptr(), UTF8);
+        if key.is_null() {
+            return None;
+        }
+        let key = AxRef(key);
+        let mut val: CFRef = std::ptr::null();
+        let status = AXUIElementCopyAttributeValue(sys.0, key.0, &mut val);
+        if (status != 0 && status != NO_VALUE) || val.is_null() {
+            return None;
+        }
+        let app = AxRef(val);
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
+/// If a non-activating elevated launcher (such as Spotlight / Siri AI / Raycast) currently
+/// holds macOS Accessibility focus in unpinned mode, return its `(pid, focused_window_rect)`.
+fn ax_focused_elevated_window(top_layer0_pid: Option<i32>) -> Option<(i32, CGRect)> {
+    if crate::control::pin::is_pinned() {
+        return None;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateSystemWide() -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+        fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFGetTypeID(value: CFRef) -> usize;
+        fn CFStringCreateWithCString(
+            allocator: CFRef,
+            bytes: *const c_char,
+            encoding: u32,
+        ) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    const UTF8: u32 = 0x08000100;
+    const NO_VALUE: i32 = -25212;
+    let copy_attr = |el: CFRef, name: &CStr| -> Option<AxRef> {
+        unsafe {
+            let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+            if key.is_null() {
+                return None;
+            }
+            let key = AxRef(key);
+            let mut val: CFRef = std::ptr::null();
+            let status = AXUIElementCopyAttributeValue(el, key.0, &mut val);
+            if (status == 0 || status == NO_VALUE) && !val.is_null() {
+                Some(AxRef(val))
+            } else {
+                None
+            }
+        }
+    };
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let sys = AxRef(sys);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
+        let app = copy_attr(sys.0, c"AXFocusedApplication")?;
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
+            return None;
+        }
+        if top_layer0_pid == Some(pid) {
+            return None;
+        }
+        if is_elevated_security_bundle(bundle_id(pid).as_deref()) {
+            return None;
+        }
+        let _ = AXUIElementSetMessagingTimeout(app.0, 0.12);
+        let win = copy_attr(app.0, c"AXFocusedWindow")?;
+        let mut win_pid: i32 = 0;
+        if AXUIElementGetPid(win.0, &mut win_pid) != 0 || win_pid != pid {
+            return None;
+        }
+        let pos = copy_attr(win.0, c"AXPosition")?;
+        let size = copy_attr(win.0, c"AXSize")?;
+        let mut frame = CGRect::default();
+        if CFGetTypeID(pos.0) != AXValueGetTypeID()
+            || CFGetTypeID(size.0) != AXValueGetTypeID()
+            || AXValueGetValue(pos.0, 1, (&raw mut frame.origin).cast()) == 0
+            || AXValueGetValue(size.0, 2, (&raw mut frame.size).cast()) == 0
+            || frame.is_empty()
+        {
+            return None;
+        }
+        Some((pid, frame))
+    }
+}
+
+/// Per-PID check for whether an elevated non-security launcher (e.g. Spotlight,
+/// Raycast) currently holds AX focus. Works on macOS 27 headless worker threads
+/// even when system-wide `AXFocusedApplication` returns `-25204`.
+fn ax_pid_has_focus(pid: i32) -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateApplication(pid: i32) -> CFRef;
+        fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(
+            element: CFRef,
+            attribute: CFRef,
+            value: *mut CFRef,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CFRef);
+        fn CFStringCreateWithCString(alloc: CFRef, c_str: *const c_char, encoding: u32) -> CFRef;
+    }
+    struct AxRef(CFRef);
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+    const UTF8: u32 = 0x08000100;
+    unsafe {
+        if AXIsProcessTrusted() == 0 || pid <= 0 {
+            return false;
+        }
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let app = AxRef(app);
+        let _ = AXUIElementSetMessagingTimeout(app.0, 0.08);
+        for attr in [c"AXFocusedUIElement", c"AXFocusedWindow"] {
+            let key = CFStringCreateWithCString(std::ptr::null(), attr.as_ptr(), UTF8);
+            if key.is_null() {
+                continue;
+            }
+            let key = AxRef(key);
+            let mut val: CFRef = std::ptr::null();
+            let status = AXUIElementCopyAttributeValue(app.0, key.0, &mut val);
+            if status == 0 && !val.is_null() {
+                let _val = AxRef(val);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Pure selection rule for `frontmost_app_pid_fallback`:
+/// scans live Quartz z-order front-to-back, preferring a focused elevated launcher
+/// (`0 < layer < 24`, non-security, AX-focused) above standard windows, and otherwise
+/// selecting the frontmost `layer == 0` window's PID (skipping self and resident HUD).
+fn select_live_frontmost_pid(
+    entries: &[(i32, i32, f64, f64, bool, bool)],
+    self_pid: i32,
+    resident_hud_pid: Option<u32>,
+) -> Option<i32> {
+    for &(layer, pid, width, height, is_security, has_focused_ax) in entries {
+        if pid <= 0
+            || pid == self_pid
+            || resident_hud_pid.is_some_and(|r| r == pid as u32)
+            || width < 20.0
+            || height < 20.0
+        {
+            continue;
+        }
+        if layer > 0 && layer < 24 && !is_security && has_focused_ax {
+            return Some(pid);
+        }
+        if layer == 0 {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Live fallback PID for macOS 27 worker threads where system-wide
+/// `AXFocusedApplication` returns `kAXErrorCannotComplete` (-25204).
+///
+/// Queries WindowServer directly via `CGWindowListCopyWindowInfo` instead of
+/// `NSWorkspace.sharedWorkspace.frontmostApplication`, which caches per-runloop
+/// and stays frozen at the startup app inside headless stdio MCP processes.
+pub(super) fn frontmost_app_pid_fallback() -> Option<i32> {
+    let _pool = Pool::new();
+    let self_pid = std::process::id() as i32;
+    let resident_hud_pid = RESIDENT_HUD_CANVAS.lock().ok().and_then(|s| s.map(|(p, _)| p));
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let mut checked_elevated = Vec::new();
+    let mut entries = Vec::new();
+    for dict in &list {
+        let layer = unsafe {
+            msg!(
+                CFDictionaryGetValue(*dict, window::kCGWindowLayer.cast()),
+                c"intValue",
+                i32
+            )
+        };
+        if layer < 0 || layer >= 24 {
+            continue;
+        }
+        let pid = unsafe {
+            msg!(
+                CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast()),
+                c"intValue",
+                i32
+            )
+        };
+        if pid <= 0 || pid == self_pid || resident_hud_pid.is_some_and(|r| r == pid as u32) {
+            continue;
+        }
+        let Some(rect) = window_rect(*dict) else {
+            continue;
+        };
+        if rect.size.width < 20.0 || rect.size.height < 20.0 {
+            continue;
+        }
+        if layer == 0 {
+            entries.push((layer, pid, rect.size.width, rect.size.height, false, false));
+            break;
+        }
+        let is_security = is_elevated_security_bundle(bundle_id(pid).as_deref());
+        let has_focus = if !is_security && !checked_elevated.contains(&pid) {
+            checked_elevated.push(pid);
+            ax_pid_has_focus(pid)
+        } else {
+            false
+        };
+        entries.push((
+            layer,
+            pid,
+            rect.size.width,
+            rect.size.height,
+            is_security,
+            has_focus,
+        ));
+    }
+    select_live_frontmost_pid(&entries, self_pid, resident_hud_pid)
+}
+
 // Quartz returns front-to-back dictionaries. For an effect edge, every window
 // above the foreground that covers the actual anchor is a potential occluder.
 pub(super) fn front_window(
@@ -502,11 +1589,42 @@ pub(super) fn front_window(
     anchor: Option<CGPoint>,
     capture: bool,
 ) -> Option<(WindowInfo, WindowIdentity)> {
+    unsafe extern "C" {
+        fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
+    }
+    let rects_overlap = |a: CGRect, b: CGRect| -> bool {
+        a.size.width > 0.0
+            && a.size.height > 0.0
+            && b.size.width > 0.0
+            && b.size.height > 0.0
+            && a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    };
     let _pool = Pool::new();
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
     )?;
+    let top_layer0_pid = list.iter().find_map(|dict| unsafe {
+        let value = |key| CFDictionaryGetValue(*dict, key);
+        let layer = value(window::kCGWindowLayer.cast());
+        if !layer.is_null() && msg!(layer, c"intValue", i32) == 0 {
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            (pid > 0).then_some(pid)
+        } else {
+            None
+        }
+    });
+    let mut cached_elevated_focus: Option<Option<(i32, CGRect)>> = None;
+    let mut elevated_focus = || -> Option<(i32, CGRect)> {
+        *cached_elevated_focus.get_or_insert_with(|| ax_focused_elevated_window(top_layer0_pid))
+    };
+    let mut cached_ax_hit: Option<Option<i32>> = None;
+    let mut ax_hit = |p: CGPoint| -> Option<i32> {
+        *cached_ax_hit.get_or_insert_with(|| ax_hit_pid_at(p))
+    };
     for dict in &list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
@@ -514,24 +1632,122 @@ pub(super) fn front_window(
             if layer.is_null() {
                 return None;
             }
-            if msg!(layer, c"intValue", i32) != 0 {
-                if let Some(p) = anchor
-                    && window_rect(*dict)?.contains(&p)
-                {
-                    // Only the canvas is permanently mouse-transparent. A
-                    // visible Pill or panel can still intercept the press.
-                    let id = msg!(
-                        value(window::kCGWindowNumber.cast()),
-                        c"unsignedIntValue",
-                        u32
-                    );
-                    let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
-                    if id == 0
-                        || pid as u32 != std::process::id()
-                        || HUD.lock().ok()?.snapshot()?.0[0] != id
+            let layer_num = msg!(layer, c"intValue", i32);
+            if layer_num != 0 {
+                let id = msg!(
+                    value(window::kCGWindowNumber.cast()),
+                    c"unsignedIntValue",
+                    u32
+                );
+                let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+                let own_canvas = id != 0
+                    && pid > 0
+                    && pid as u32 == std::process::id()
+                    && HUD
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.snapshot())
+                        .is_some_and(|(ids, _)| ids[0] == id);
+                let resident_canvas = is_resident_hud_canvas(pid, id);
+                if let Some(p) = anchor {
+                    if let Some(rect) = window_rect(*dict)
+                        && rect.contains(&p)
                     {
+                        if own_canvas || resident_canvas || allowlisted_overlay(*dict, screens, pid, id) {
+                            continue;
+                        }
+                        // Real AX hit-test tie-breaker: if macOS routes clicks at `p` to a
+                        // different process underneath (e.g. transparent regions of Notification
+                        // Center, Sand, or Siri AI), skip this click-through overlay.
+                        let Some(hit_pid) = ax_hit(p) else {
+                            return None;
+                        };
+                        if hit_pid != pid {
+                            continue;
+                        }
+                        // If macOS routes clicks at `p` to this elevated window AND it is the
+                        // active non-activating launcher (e.g. Spotlight / Siri AI / Raycast),
+                        // return it as the hit target.
+                        if layer_num > 0
+                            && layer_num < 24
+                            && pid > 0
+                            && id != 0
+                            && let Some((ax_pid, ax_frame)) = elevated_focus()
+                            && ax_pid == pid
+                            && (CGRectEqualToRect(rect, ax_frame) || rects_overlap(rect, ax_frame))
+                        {
+                            let string = |key| {
+                                let text = msg!(value(key), c"UTF8String", *const c_char);
+                                (!text.is_null())
+                                    .then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+                            };
+                            let app = if apps.is_empty() {
+                                string(window::kCGWindowOwnerName.cast())
+                            } else {
+                                Some(bundle_id(pid)?)
+                            };
+                            if semantic::app_excluded(apps, || app.as_deref()) {
+                                return None;
+                            }
+                            let info = WindowInfo {
+                                editable: None,
+                                id: id.to_string(),
+                                title: if capture {
+                                    string(window::kCGWindowName.cast()).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                },
+                                app,
+                                bounds: pixel_bounds(screens, rect),
+                            };
+                            let identity = WindowIdentity {
+                                process_id: Some(pid as u32),
+                                ..WindowIdentity::from(&info)
+                            };
+                            return Some((info, identity));
+                        }
                         return None;
                     }
+                } else if layer_num > 0
+                    && layer_num < 24
+                    && pid > 0
+                    && id != 0
+                    && !own_canvas
+                    && !resident_canvas
+                    && let Some(rect) = window_rect(*dict)
+                    && let Some((ax_pid, ax_frame)) = elevated_focus()
+                    && ax_pid == pid
+                    && (CGRectEqualToRect(rect, ax_frame) || rects_overlap(rect, ax_frame))
+                {
+                    let string = |key| {
+                        let text = msg!(value(key), c"UTF8String", *const c_char);
+                        (!text.is_null())
+                            .then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+                    };
+                    let app = if apps.is_empty() {
+                        string(window::kCGWindowOwnerName.cast())
+                    } else {
+                        Some(bundle_id(pid)?)
+                    };
+                    if semantic::app_excluded(apps, || app.as_deref()) {
+                        return None;
+                    }
+                    let info = WindowInfo {
+                        editable: None,
+                        id: id.to_string(),
+                        title: if capture {
+                            string(window::kCGWindowName.cast()).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        app,
+                        bounds: pixel_bounds(screens, rect),
+                    };
+                    let identity = WindowIdentity {
+                        process_id: Some(pid as u32),
+                        ..WindowIdentity::from(&info)
+                    };
+                    return Some((info, identity));
                 }
                 continue;
             }
@@ -546,12 +1762,36 @@ pub(super) fn front_window(
             }
             let rect = window_rect(*dict)?;
             if !capture {
-                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
-                let front = msg!(workspace, c"frontmostApplication", objc::Id);
-                if msg!(front, c"processIdentifier", i32) != pid
-                    || anchor.is_some_and(|p| !rect.contains(&p))
-                {
-                    return None;
+                if let Some(p) = anchor {
+                    // For pointer actions, skip layer-0 windows that do not cover the
+                    // target point so clicks/scrolls on visible non-frontmost windows
+                    // or main windows beneath smaller auxiliary windows still resolve.
+                    if !rect.contains(&p) {
+                        continue;
+                    }
+                } else {
+                    // Use live AXFocusedApplication PID when it actually owns an on-screen
+                    // layer-0 window; otherwise (e.g. windowless Siri AI left in AX focus
+                    // after Spotlight dismisses on macOS 27) fall back to WindowServer's
+                    // live top layer-0 PID.
+                    let front_pid = ax_focused_app_pid()
+                        .filter(|&fp| {
+                            list.iter().any(|d| {
+                                let l = CFDictionaryGetValue(*d, window::kCGWindowLayer.cast());
+                                !l.is_null()
+                                    && msg!(l, c"intValue", i32) == 0
+                                    && msg!(
+                                        CFDictionaryGetValue(*d, window::kCGWindowOwnerPID.cast()),
+                                        c"intValue",
+                                        i32
+                                    ) == fp
+                            })
+                        })
+                        .or(top_layer0_pid)
+                        .unwrap_or(pid);
+                    if front_pid != pid {
+                        return None;
+                    }
                 }
             }
             let string = |key| {
@@ -611,9 +1851,16 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         }
         None => None,
     };
-    let Some((window, identity)) = front_window(&displays, driver.exclusions(), point, false)
+    let Some((window, foreground)) = front_window(&displays, driver.exclusions(), None, false)
     else {
         return CheckResult::Unavailable;
+    };
+    let hit = match point {
+        Some(p) => match front_window(&displays, driver.exclusions(), Some(p), false) {
+            Some((_, identity)) => Some(identity),
+            None => return CheckResult::Unavailable,
+        },
+        None => None,
     };
     let binding = driver.binding();
     let live = SurfaceEvidence {
@@ -621,12 +1868,12 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         topology_revision: target.evidence.topology_revision,
         layout_revision: target.evidence.layout_revision,
         source_revision: driver.source_revision(pin.observation_id),
-        foreground: Some(identity.clone()),
+        foreground: Some(foreground),
         geometry: window.bounds.map(|outer_bounds| WindowGeometry {
             outer_bounds,
             visible_frame_bounds: None,
         }),
-        hit: point.map(|_| identity),
+        hit,
     };
     let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
         anchor,
@@ -636,8 +1883,158 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct MockWin {
+    layer: i32,
+    pid: i32,
+    id: u32,
+    rect: CGRect,
+}
+
+#[cfg(test)]
+fn select_window_for_test(
+    windows: &[MockWin],
+    frontmost_pid: i32,
+    self_pid: u32,
+    self_canvas_id: u32,
+    resident_canvas: Option<(u32, u32)>,
+    anchor: Option<CGPoint>,
+) -> Option<u32> {
+    for w in windows {
+        if w.layer != 0 {
+            if let Some(p) = anchor
+                && w.rect.contains(&p)
+            {
+                let own_canvas = w.id != 0 && w.pid as u32 == self_pid && self_canvas_id == w.id;
+                let resident =
+                    w.pid > 0 && w.id != 0 && resident_canvas == Some((w.pid as u32, w.id));
+                if !own_canvas && !resident {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if w.pid <= 0 || w.id == 0 {
+            return None;
+        }
+        if let Some(p) = anchor {
+            if !w.rect.contains(&p) {
+                continue;
+            }
+            return Some(w.id);
+        } else {
+            if w.pid != frontmost_pid {
+                return None;
+            }
+            return Some(w.id);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_allowlist_skips_only_exact_full_display_overlays() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let display = rect(0., 0., 1800., 1169.);
+        let displays = [display];
+        let grok = "com.anysphere.sand";
+        let list = parse_overlay_allowlist(
+            "# comment\n\ncom.anysphere.sand:Sand\nbroken\n:Sand\ncom.x:\n",
+        );
+        assert_eq!(list, vec![(grok.to_string(), "Sand".to_string())]);
+        let check = |list: &[(String, String)], bundle, name, pid, id, r| {
+            overlay_skippable(list, bundle, name, pid, id, r, &displays)
+        };
+        // Matching overlay covering the full display is skipped.
+        assert!(check(&list, Some(grok), Some("Sand"), 43520, 6033, display));
+        assert!(check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6034,
+            rect(1., -1., 1799., 1170.5)
+        ));
+        // Visible bottom-right nugget and popups still block.
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6031,
+            rect(1354., 1037., 442., 176.)
+        ));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6035,
+            rect(660., 443., 480., 220.)
+        ));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6032,
+            rect(547., 316., 707., 474.)
+        ));
+        // Different bundle, different or missing title, case mismatch.
+        assert!(!check(
+            &list,
+            Some("com.example.other"),
+            Some("Sand"),
+            1,
+            2,
+            display
+        ));
+        assert!(!check(&list, None, Some("Sand"), 1, 2, display));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Grok Bot"),
+            43520,
+            6029,
+            display
+        ));
+        assert!(!check(&list, Some(grok), None, 43520, 6029, display));
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("sand"),
+            43520,
+            6033,
+            display
+        ));
+        assert!(!check(
+            &list,
+            Some("com.anysphere.Sand"),
+            Some("Sand"),
+            43520,
+            6033,
+            display
+        ));
+        // Invalid pid/id.
+        assert!(!check(&list, Some(grok), Some("Sand"), 0, 6033, display));
+        assert!(!check(&list, Some(grok), Some("Sand"), 43520, 0, display));
+        // Empty allowlist fails closed.
+        assert!(!check(&[], Some(grok), Some("Sand"), 43520, 6033, display));
+        assert!(parse_overlay_allowlist("").is_empty());
+        // Partial display coverage (full width, not full height) blocks.
+        assert!(!check(
+            &list,
+            Some(grok),
+            Some("Sand"),
+            43520,
+            6033,
+            rect(0., 0., 1800., 1100.)
+        ));
+    }
 
     #[test]
     fn coverage_uses_native_ids_for_every_intersecting_window() {
@@ -1221,5 +2618,131 @@ mod tests {
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
         }
+    }
+
+    #[test]
+    fn pointer_hit_skips_non_covering_layer0_and_resident_canvas_but_blocks_occluders() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let full = rect(0., 0., 1800., 1169.);
+        let claude_main = rect(0., 40., 900., 1000.);
+        let claude_modal = rect(200., 120., 500., 300.);
+        let terminal = rect(920., 40., 860., 1000.);
+        let resident_pill = rect(1450., 20., 320., 44.);
+
+        let windows = [
+            MockWin {
+                layer: 25,
+                pid: 700,
+                id: 7001,
+                rect: full,
+            },
+            MockWin {
+                layer: 25,
+                pid: 700,
+                id: 7002,
+                rect: resident_pill,
+            },
+            MockWin {
+                layer: 0,
+                pid: 200,
+                id: 2001,
+                rect: terminal,
+            },
+            MockWin {
+                layer: 0,
+                pid: 100,
+                id: 1002,
+                rect: claude_modal,
+            },
+            MockWin {
+                layer: 0,
+                pid: 100,
+                id: 1001,
+                rect: claude_main,
+            },
+        ];
+
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                200,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(100., 600.))
+            ),
+            Some(1001)
+        );
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                100,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(300., 200.))
+            ),
+            Some(1002)
+        );
+        assert_eq!(
+            select_window_for_test(
+                &windows,
+                200,
+                999,
+                0,
+                Some((700, 7001)),
+                Some(CGPoint::new(1500., 35.))
+            ),
+            None
+        );
+        assert_eq!(
+            select_window_for_test(&windows, 200, 999, 0, Some((700, 7001)), None),
+            Some(2001)
+        );
+        assert_eq!(
+            select_window_for_test(&windows, 100, 999, 0, Some((700, 7001)), None),
+            None
+        );
+    }
+
+    #[test]
+    fn resident_hud_canvas_registration_matches_and_clears() {
+        set_resident_hud_canvas(4242, 9001);
+        assert!(is_resident_hud_canvas(4242, 9001));
+        assert!(!is_resident_hud_canvas(4242, 9002));
+        assert!(!is_resident_hud_canvas(4243, 9001));
+        clear_resident_hud_canvas();
+        assert!(!is_resident_hud_canvas(4242, 9001));
+    }
+
+    #[test]
+    fn select_live_frontmost_pid_uses_live_z_order_and_focused_launchers() {
+        // (layer, pid, width, height, is_security, has_focused_ax)
+        let self_pid = 100;
+        let hud_pid = Some(200);
+
+        // 1. Live frontmost layer-0 window (Mail=51092) wins over background (Antigravity=22924),
+        // skipping self, resident HUD, and unfocused overlays.
+        let mail_front = vec![
+            (20, 200, 1800.0, 1200.0, false, false), // resident HUD
+            (20, 900, 300.0, 80.0, false, false),    // unfocused notification/overlay
+            (0, 51092, 1660.0, 1884.0, false, false), // Mail (live frontmost)
+            (0, 22924, 3402.0, 1800.0, false, false), // Antigravity (behind)
+        ];
+        assert_eq!(select_live_frontmost_pid(&mail_front, self_pid, hud_pid), Some(51092));
+
+        // 2. Focused elevated Spotlight launcher (pid=777) above Mail wins over Mail.
+        let spotlight_open = vec![
+            (20, 777, 680.0, 68.0, false, true),     // Spotlight focused
+            (0, 51092, 1660.0, 1884.0, false, false), // Mail behind
+        ];
+        assert_eq!(select_live_frontmost_pid(&spotlight_open, self_pid, hud_pid), Some(777));
+
+        // 3. Elevated security/TCC dialog (is_security=true) is never picked as a launcher.
+        let tcc_dialog = vec![
+            (20, 888, 320.0, 220.0, true, true),     // TCC System Events dialog
+            (0, 51092, 1660.0, 1884.0, false, false),
+        ];
+        assert_eq!(select_live_frontmost_pid(&tcc_dialog, self_pid, hud_pid), Some(51092));
     }
 }

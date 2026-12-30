@@ -37,6 +37,7 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Clear
             | Action::Stop
             | Action::Wait(_)
+            | Action::WaitUntil { .. }
             | Action::Key { .. }
             | Action::Text(_) => false,
         },
@@ -184,8 +185,17 @@ impl SafetyAdmission {
         }
         if mode == ExecutionMode::DryRun {
             let frame = work.before().await?;
+            let active_pid = None;
+            if let Err(denial) = crate::control::pin::check_dry_run_update(update, active_pid) {
+                if let Some(attempt) = &work.attempt {
+                    attempt.refuse(super::RefusalCode::PinDenied);
+                }
+                return Ok(AdmissionDecision::Block(denial.to_string()));
+            }
             let action = match update {
-                Update::Ready(Action::Wait(delay)) => super::ResolvedAction::wait(&frame, *delay),
+                Update::Ready(Action::Wait(delay) | Action::WaitUntil { max: delay, .. }) => {
+                    super::ResolvedAction::wait(&frame, *delay)
+                }
                 _ => work.resolve(update, &frame, frame.bounds).await?,
             };
             return Ok(AdmissionDecision::Plan(action));
@@ -197,18 +207,22 @@ impl SafetyAdmission {
             work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
         }
         let entry = &work.entry;
+        let allow_unknown_focus = work.policy.allows_unknown_focus();
         let floor = if node_review
             || mode == ExecutionMode::StepConfirm
-            || matches!(
-                entry,
-                Some(TextEntryEvidence::UnknownFocus { .. } | TextEntryEvidence::Protected)
-            )
+            || matches!(entry, Some(TextEntryEvidence::Protected))
+            || (!allow_unknown_focus
+                && matches!(entry, Some(TextEntryEvidence::UnknownFocus { .. })))
             || (matches!(entry, Some(TextEntryEvidence::Unavailable))
                 && work.policy.requires_clear())
         {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
+        } else if (allow_unknown_focus || crate::control::pin::is_pinned())
+            && gate::plain_enter(update)
+        {
+            false
         } else {
             gate::requires_review(update)
         };

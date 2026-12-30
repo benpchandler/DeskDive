@@ -238,7 +238,10 @@ impl Owner {
                         observation_id: frame.observation_id,
                         ..pin.clone()
                     }
-                } else if let Update::Ready(Action::Wait(delay)) = update {
+                } else if let Update::Ready(
+                    Action::Wait(delay) | Action::WaitUntil { max: delay, .. },
+                ) = update
+                {
                     ResolvedAction::wait(&frame, delay)
                 } else {
                     work.resolve(&update, &frame, original_bounds.unwrap_or(frame.bounds))

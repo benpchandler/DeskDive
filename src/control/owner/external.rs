@@ -680,6 +680,14 @@ impl Owner {
             }
         }
         let now = Instant::now();
+        if self.config.auto_resume_on_user_idle.is_some()
+            && matches!(
+                request,
+                ExternalRequest::Observe { .. } | ExternalRequest::Act { .. }
+            )
+        {
+            self.takeover_until = Some(now + Duration::from_secs(15));
+        }
         let route = match self.remote.registry.prepare(request, now) {
             Ok(route) => route,
             Err(e) => {
@@ -699,6 +707,7 @@ impl Owner {
                 ..
             } => (client, request_id, mutation),
             ExternalRoute::Forward(ExternalRequest::Observe { roi: None, .. }) => {
+                crate::overlay::ensure_live_hud_visible();
                 let _ = reply.send(Ok(ExternalReply::Acknowledged));
                 return;
             }
@@ -915,6 +924,48 @@ impl Owner {
                             options,
                             ..Destination::new(self.proposal_origin())
                         };
+                        if let Update::Ready(ref action) = update {
+                            let (phase, readout, _tag) =
+                                crate::overlay::hud_control::mcp_action_readout(action);
+                            self.last_completed_action =
+                                self.action_readout.replace(Arc::from(readout));
+                            let cues = self.feedback();
+                            cues.send(crate::overlay::HudCueKind::Phase(phase));
+                            if let Some(obs) = self.last.as_ref() {
+                                let target_point = match action {
+                                    Action::Click {
+                                        target: Target::Point(p),
+                                        ..
+                                    }
+                                    | Action::Move {
+                                        target: Target::Point(p),
+                                    }
+                                    | Action::Scroll {
+                                        target: Target::Point(p),
+                                        ..
+                                    } => p.to_pixel(obs.bounds).ok(),
+                                    Action::Drag {
+                                        to: Target::Point(p),
+                                        ..
+                                    } => p.to_pixel(obs.bounds).ok(),
+                                    _ => None,
+                                };
+                                if let Some((px, py)) = target_point {
+                                    let highlight_box = Rect {
+                                        x: px.saturating_sub(24).max(obs.bounds.x),
+                                        y: py.saturating_sub(16).max(obs.bounds.y),
+                                        width: 48,
+                                        height: 32,
+                                    };
+                                    cues.send(crate::overlay::HudCueKind::Target(
+                                        crate::overlay::HudTarget {
+                                            point: (px, py),
+                                            bounds: Some(highlight_box),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
                         let envelope = Envelope {
                             session_id: self.status.session_id.clone(),
                             generation_id: self.status.generation_id,

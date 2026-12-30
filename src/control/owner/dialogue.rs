@@ -296,7 +296,9 @@ impl Dialogue {
         // a tool. Only bare inspect and wait may recover a missing scene.
         // After capture only interruption controls can still recover without a frame.
         let can_rebind = match update {
-            Update::Ready(Action::Inspect { target: None } | Action::Wait(_)) => {
+            Update::Ready(
+                Action::Inspect { target: None } | Action::Wait(_) | Action::WaitUntil { .. },
+            ) => {
                 status.observation_id.is_none()
             }
             Update::Ready(Action::Stop) | Update::Cancelled(_) => status

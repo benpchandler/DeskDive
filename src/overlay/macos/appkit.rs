@@ -64,6 +64,13 @@ unsafe extern "C" {
     );
     fn deskdive_input_anchor(window: Id, local: CGRect);
     fn deskdive_input_focus(window: Id, editing: bool, discard: bool) -> bool;
+    fn deskdive_panel_apply_vibrancy(window: Id, corner_radius: f64, content: Id);
+    fn deskdive_panel_dismiss_monitor_set(
+        active: bool,
+        panel_win: Id,
+        pill_win: Id,
+        cb: Option<unsafe extern "C" fn()>,
+    );
 }
 
 fn sync_document(window: Id, editor: &Editor) {
@@ -228,6 +235,13 @@ pub(super) fn post_wake() {
 }
 
 static REDRAW: AtomicBool = AtomicBool::new(false);
+static PANEL_DISMISS: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn on_panel_outside_dismiss() {
+    PANEL_DISMISS.store(true, Ordering::Release);
+    post_wake();
+}
+
 unsafe extern "C" fn display_changed(_: u32, flags: u32, _: *const c_void) {
     if flags & 1 == 0 {
         REDRAW.store(true, Ordering::Release);
@@ -271,6 +285,9 @@ impl Application {
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
                     w.events.push(UiInput::Redraw);
+                }
+                if PANEL_DISMISS.swap(false, Ordering::AcqRel) {
+                    w.events.push(UiInput::Escape);
                 }
                 if w.events.len() != before {
                     if let Some(wake) = &w.wake {
@@ -340,6 +357,13 @@ fn command_class() -> Result<Id, OverlayError> {
     }
 }
 
+/// NSStatusWindowLevel — floats above normal and floating application windows.
+pub(crate) const HUD_PANEL_LEVEL: isize = 25;
+/// NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0)
+/// | NSWindowCollectionBehaviorStationary (1 << 4)
+/// | NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8)
+pub(crate) const HUD_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
+
 struct Panel(Id, bool);
 
 impl Panel {
@@ -380,8 +404,8 @@ impl Panel {
             msg!(p, c"setBackgroundColor:", (), Id => msg!(class(c"NSColor"), c"clearColor", Id));
             msg!(p, c"setHasShadow:", (), ObjcBool => NO);
             msg!(p, c"setHidesOnDeactivate:", (), ObjcBool => NO);
-            msg!(p, c"setLevel:", (), isize => 25); // NSStatusWindowLevel
-            msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 8)); // all Spaces, full-screen auxiliary
+            msg!(p, c"setLevel:", (), isize => HUD_PANEL_LEVEL); // NSStatusWindowLevel
+            msg!(p, c"setCollectionBehavior:", (), usize => HUD_COLLECTION_BEHAVIOR);
             msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), ObjcBool => YES);
             msg!(p, c"setIgnoresMouseEvents:", (), ObjcBool => if canvas { YES } else { NO });
             Ok(Self(p, command))
@@ -394,9 +418,8 @@ impl Panel {
             if self.1 {
                 // Replacing the input view on a scale or anchor change would
                 // resign first responder and end the current conversion.
-                let view = msg!(self.0, c"contentView", Id);
-                let images = msg!(class(c"NSArray"), c"arrayWithObject:", Id, Id => content);
-                msg!(view, c"setSubviews:", (), Id => images);
+                let radius = (frame.size.height * 0.5).min(20.0);
+                deskdive_panel_apply_vibrancy(self.0, radius, content);
             } else {
                 msg!(self.0, c"setContentView:", (), Id => content);
             }
@@ -844,6 +867,15 @@ impl Windows {
         Ok(())
     }
     fn publish(&self) {
+        let panel_open = self.visible && self.panel.ordered;
+        unsafe {
+            deskdive_panel_dismiss_monitor_set(
+                panel_open,
+                self.panel.window.0,
+                self.pill.window.0,
+                panel_open.then_some(on_panel_outside_dismiss),
+            );
+        }
         let ids = [
             self.canvas.id(),
             if self.pill.ordered {
@@ -906,6 +938,9 @@ impl Windows {
                 }
             }
         } else {
+            unsafe {
+                deskdive_panel_dismiss_monitor_set(false, null_mut(), null_mut(), None);
+            }
             HUD.lock().unwrap().publish(None);
         }
         Ok(())
@@ -1094,7 +1129,26 @@ impl Windows {
 }
 impl Drop for Windows {
     fn drop(&mut self) {
+        unsafe {
+            deskdive_panel_dismiss_monitor_set(false, null_mut(), null_mut(), None);
+        }
         self.blur(false);
         let _ = self.set_visible(false);
+    }
+}
+
+#[cfg(test)]
+mod panel_behavior_tests {
+    use super::*;
+
+    #[test]
+    fn hud_panel_stays_topmost_and_stationary_across_spaces() {
+        const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+        const STATIONARY: usize = 1 << 4;
+        const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+        assert_eq!(HUD_PANEL_LEVEL, 25);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & STATIONARY, 0);
+        assert_ne!(HUD_COLLECTION_BEHAVIOR & FULL_SCREEN_AUXILIARY, 0);
     }
 }

@@ -212,10 +212,20 @@ pub struct PillLayout {
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
+    /// Immediately pauses automation and hands control to the user.
+    pub take_control: Option<Rect>,
+    /// Pause & Annotate trigger button.
+    pub pause_annotate: Option<Rect>,
+    /// Toggles the Expanded Drawer + Task Queue.
+    pub drawer_toggle: Option<Rect>,
+    /// Monochrome mic toggle button.
+    pub mic_toggle: Option<Rect>,
     pub(super) card: Option<CardLayout>,
     pub(super) permission: Option<(u64, AgentPermissionRequest)>,
     pub(super) status: Rect,
     pub(super) notice: Option<MsgKey>,
+    pub(super) status_override: Option<String>,
+    pub(super) progress: Option<(u16, u16)>,
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
@@ -340,6 +350,29 @@ impl PillLayout {
         can_edit: bool,
         notice: Option<MsgKey>,
     ) -> Self {
+        Self::layout_with_status(
+            scene,
+            host,
+            options,
+            presentation,
+            fonts,
+            can_edit,
+            notice,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layout_with_status(
+        scene: &Scene,
+        host: Rect,
+        options: HudOptions,
+        presentation: &HudPresentation,
+        fonts: &mut FontSystem,
+        can_edit: bool,
+        notice: Option<MsgKey>,
+        status_override: Option<&str>,
+    ) -> Self {
         let c = I18nCatalog::new(options.locale);
         let state = &scene.pill;
         let trusted = matches!(presentation, HudPresentation::Trusted(_))
@@ -361,11 +394,17 @@ impl PillLayout {
             orb: empty,
             status: empty,
             notice,
+            status_override: None,
+            progress: None,
             editor: None,
             stop: None,
             resume: None,
             confirm: None,
             cancel: None,
+            take_control: None,
+            pause_annotate: None,
+            drawer_toggle: None,
+            mic_toggle: None,
             card: None,
             permission: None,
             locale: options.locale,
@@ -411,15 +450,30 @@ impl PillLayout {
             } else if stopped {
                 labels.fill(StatusStopped);
             }
-            let longest = labels
+            let custom_status = status_override
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !stopped && !editing && notice.is_none());
+            let mut longest = labels
                 .iter()
                 .map(|&k| label_width(fonts, k))
                 .max()
                 .unwrap()
                 .max(72);
+            if let Some(custom) = custom_status {
+                let custom_w =
+                    (render::measure_text(fonts, custom, None, s, Weight::SEMIBOLD).0 as f32 / s)
+                        .ceil() as u32;
+                longest = longest.max(custom_w + 8);
+                l.status_override = Some(custom.to_owned());
+            }
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
-            let reserved = if stopped {
+            let quiet_idle = custom_status.is_some() && *state == PillState::Ready;
+            let hide_stop = stopped || quiet_idle;
+            let secondary = !hide_stop
+                && custom_status.is_none()
+                && (can_edit || paused)
+                && 94 + longest + stop_w <= available;
+            let reserved = if hide_stop {
                 54
             } else if secondary {
                 94 + stop_w
@@ -445,7 +499,7 @@ impl PillLayout {
             };
             l.orb = control(5, 32);
             l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
-            if !stopped {
+            if !hide_stop {
                 let x = w - 6 - stop_w;
                 l.stop = Some(control(x, stop_w));
                 if editing {
@@ -825,6 +879,18 @@ impl PillLayout {
         if hit(self.stop) {
             return Some(StopClicked);
         }
+        if hit(self.take_control) {
+            return Some(TakeControlClicked);
+        }
+        if hit(self.pause_annotate) {
+            return Some(PauseAndAnnotateClicked);
+        }
+        if hit(self.drawer_toggle) {
+            return Some(ToggleDrawerClicked);
+        }
+        if hit(self.mic_toggle) {
+            return Some(VoiceToggleClicked);
+        }
         if let Some((presentation_id, request)) = &self.permission {
             if source != crate::desktop::InputSource::Physical {
                 return None;
@@ -1126,5 +1192,42 @@ mod tests {
         assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);
         assert!(b.y >= layout.bounds.y + layout.bounds.height as i32);
         assert!(b.y + b.height as i32 <= host.y + host.height as i32);
+    }
+
+    #[test]
+    fn pill_layout_widens_cleanly_for_idle_status_override() {
+        let host = rect(0, 0, 1440, 900);
+        let base = PillLayout::layout_with_status(
+            &scene(),
+            host,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut render::font_system(),
+            true,
+            None,
+            None,
+        );
+        let custom = "Armed / Idle · Last: click · 4s ago";
+        let wide = PillLayout::layout_with_status(
+            &scene(),
+            host,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut render::font_system(),
+            true,
+            None,
+            Some(custom),
+        );
+        assert_eq!(wide.status_override.as_deref(), Some(custom));
+        assert!(wide.bounds.width > base.bounds.width);
+        let stop = wide.stop.expect("stop button present");
+        assert!(
+            wide.status.x + wide.status.width as i32 <= stop.x,
+            "status text must not overlap Stop button"
+        );
+        assert!(
+            wide.orb.x + wide.orb.width as i32 <= wide.status.x + 4,
+            "orb must not overlap status text"
+        );
     }
 }

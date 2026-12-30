@@ -139,6 +139,8 @@ pub(super) async fn dispatch(
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
+    crate::control::pin::check_live_native(intent, target)
+        .map_err(|denial| ControlError::Desktop(DesktopError::PinDenied(denial.to_string())))?;
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {
         return crate::desktop::win32::launch_app(target)

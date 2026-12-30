@@ -14,8 +14,12 @@ use crate::i18n::{I18nCatalog, MsgKey};
 const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
+const EMERALD: Color = Color::rgb(0x10, 0xB9, 0x81);
+const ANNOTATE_AMBER: Color = Color::rgb(0xF5, 0x9E, 0x0B);
+const PURE_WHITE: Color = Color::rgb(255, 255, 255);
+const NOTE_BG: Color = Color::rgba(255, 255, 255, 242);
+const NOTE_INK: Color = Color::rgb(26, 26, 26);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
-const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
 const DARK: Color = Color::rgba(20, 21, 24, 250);
 const RIM: Color = Color::rgb(116, 116, 119);
@@ -55,6 +59,45 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.move_to(a.0, a.1);
     p.line_to(b.0, b.1);
     p.finish()
+}
+
+fn progress_arc(cx: f32, cy: f32, radius: f32, fraction: f32) -> Option<Path> {
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac <= 0.0 || radius <= 0.0 {
+        return None;
+    }
+    if frac >= 0.999 {
+        return PathBuilder::from_circle(cx, cy, radius);
+    }
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = frac * std::f32::consts::TAU;
+    let steps = ((frac * 48.0).ceil() as usize).max(6);
+    let mut p = PathBuilder::new();
+    for i in 0..=steps {
+        let angle = start + sweep * (i as f32 / steps as f32);
+        let px = cx + radius * angle.cos();
+        let py = cy + radius * angle.sin();
+        if i == 0 {
+            p.move_to(px, py);
+        } else {
+            p.line_to(px, py);
+        }
+    }
+    p.finish()
+}
+
+fn draw_progress_ring(p: &mut Pixmap, x: f32, y: f32, s: f32, current: u16, total: u16, color: Color) {
+    let radius = 7.5 * s;
+    if let Some(track) = PathBuilder::from_circle(x, y, radius) {
+        stroke(p, &track, alpha(INK, 0.24), 2.1 * s);
+    }
+    let frac = (f32::from(current.min(total)) / f32::from(total.max(1))).clamp(0.0, 1.0);
+    if let Some(arc) = progress_arc(x, y, radius, frac) {
+        stroke(p, &arc, color, 2.4 * s);
+    }
+    if let Some(dot) = PathBuilder::from_circle(x, y, 2.4 * s) {
+        fill(p, &dot, color);
+    }
 }
 
 pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
@@ -807,6 +850,29 @@ impl Renderer {
                 (i64::from(y) - i64::from(workspace.y)) as f32 + 0.5,
             ))
         };
+
+        // Annotation boxes (physical desktop pixels) that a label pill can attach to.
+        let boxes: Vec<Rect> = scene
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                OverlayShape::Box { bounds } => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        let mut tagged_boxes: Vec<Rect> = Vec::new();
+        // A label anchored on or just under an annotation box becomes that box's
+        // single emerald micro-tag (5px below the box) instead of a legacy dark
+        // pill that can land on top of the box, its click micro-tag, or a note.
+        let attached_box = |anchor: (i32, i32)| -> Option<Rect> {
+            boxes.iter().copied().find(|b| {
+                let slack = (48.0 * scale).round() as i32;
+                anchor.0 >= b.x
+                    && anchor.0 <= b.x + b.width as i32
+                    && anchor.1 >= b.y
+                    && anchor.1 <= b.y + b.height as i32 + slack
+            })
+        };
         for shape in &scene.shapes {
             let path = match shape {
                 OverlayShape::Circle { center, radius_px } => {
@@ -816,14 +882,25 @@ impl Renderer {
                     }
                     PathBuilder::from_circle(x, y, *radius_px as f32)
                 }
-                OverlayShape::Box { bounds } => rounded(
-                    Rect {
+                OverlayShape::Box { bounds } => {
+                    let local_box = Rect {
                         x: bounds.x.saturating_sub(workspace.x),
                         y: bounds.y.saturating_sub(workspace.y),
                         ..*bounds
-                    },
-                    6.0,
-                ),
+                    };
+                    if let Some(box_path) =
+                        rounded(local_box, hud_control::TARGET_BOX_RADIUS_PT * scale)
+                    {
+                        fill(&mut canvas, &box_path, alpha(EMERALD, 0.06));
+                        stroke(
+                            &mut canvas,
+                            &box_path,
+                            EMERALD,
+                            hud_control::TARGET_BOX_STROKE_PT * scale,
+                        );
+                    }
+                    continue;
+                }
                 OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
                     let anchor = at
@@ -831,6 +908,46 @@ impl Renderer {
                         .map_err(|e| OverlayError::Backend(e.to_string()))?;
                     // Never clamp a departed display's label onto a different one.
                     if !workspace.contains(anchor.0, anchor.1) {
+                        continue;
+                    }
+                    if let Some(target_box) = attached_box(anchor) {
+                        if tagged_boxes.contains(&target_box) {
+                            // One micro-tag per box: never stack a second label.
+                            continue;
+                        }
+                        tagged_boxes.push(target_box);
+                        let local_box = Rect {
+                            x: target_box.x.saturating_sub(workspace.x),
+                            y: target_box.y.saturating_sub(workspace.y),
+                            ..target_box
+                        };
+                        let local_workspace = Rect {
+                            x: 0,
+                            y: 0,
+                            width: workspace.width,
+                            height: workspace.height,
+                        };
+                        let tag_text = text.as_str();
+                        let (tw, th) = label_size(
+                            &mut self.fonts,
+                            tag_text,
+                            scale * 0.85,
+                            local_workspace,
+                            true,
+                        );
+                        let tag_rect =
+                            hud_control::micro_tag_rect(local_box, local_workspace, tw, th, scale);
+                        if let Some(tag_path) = rounded(tag_rect, 6.0 * scale) {
+                            fill(&mut canvas, &tag_path, EMERALD);
+                            self.text(
+                                &mut canvas,
+                                tag_rect,
+                                tag_text,
+                                PURE_WHITE,
+                                (11.0 * scale, Weight::SEMIBOLD, Align::Center),
+                                false,
+                            );
+                        }
                         continue;
                     }
                     let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
@@ -1143,14 +1260,24 @@ impl Renderer {
                     StatusListening
                 }
                 PillState::Paused => {
-                    for dx in [-3., 3.] {
-                        segment(
+                    if let Some((current, total)) = layout.progress.filter(|(_, t)| *t > 0) {
+                        draw_progress_ring(&mut p, x, y, s, current, total, AMBER);
+                    } else if layout.status_override.is_some() {
+                        fill(
                             &mut p,
-                            (x + dx * s, y - 5. * s),
-                            (x + dx * s, y + 5. * s),
+                            &PathBuilder::from_circle(x, y, 5. * s).unwrap(),
                             AMBER,
-                            3.,
                         );
+                    } else {
+                        for dx in [-3., 3.] {
+                            segment(
+                                &mut p,
+                                (x + dx * s, y - 5. * s),
+                                (x + dx * s, y + 5. * s),
+                                AMBER,
+                                3.,
+                            );
+                        }
                     }
                     if let Some(r) = layout.resume {
                         let cx = r.x as f32 + r.width as f32 / 2.;
@@ -1165,17 +1292,27 @@ impl Renderer {
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
+                    if let Some((current, total)) = layout.progress.filter(|(_, t)| *t > 0) {
+                        draw_progress_ring(&mut p, x, y, s, current, total, EMERALD);
+                    } else if layout.status_override.is_some() {
+                        fill(
+                            &mut p,
+                            &PathBuilder::from_circle(x, y, 5. * s).unwrap(),
+                            EMERALD,
+                        );
+                    } else {
+                        fill(
+                            &mut p,
+                            &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+                            EMERALD,
+                        );
+                        stroke(
+                            &mut p,
+                            &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+                            INK,
+                            2. * s,
+                        );
+                    }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
                         Some(HudPhase::Locating) => PhaseLocating,
@@ -1193,6 +1330,9 @@ impl Renderer {
                     if *state == PillState::Terminated {
                         fill(&mut p, &path, MUTED);
                         StatusStopped
+                    } else if layout.status_override.is_some() {
+                        fill(&mut p, &path, EMERALD);
+                        StatusReady
                     } else {
                         stroke(&mut p, &path, INK, 1.8 * s);
                         StatusReady
@@ -1210,10 +1350,17 @@ impl Renderer {
                     true,
                 );
             } else if *state != PillState::Editing {
+                let text = if layout.notice.is_none()
+                    && let Some(custom) = layout.status_override.as_deref()
+                {
+                    custom
+                } else {
+                    c.text(layout.notice.unwrap_or(key))
+                };
                 self.wrapped(
                     &mut p,
                     layout.status,
-                    c.text(layout.notice.unwrap_or(key)),
+                    text,
                     s,
                     Weight::SEMIBOLD,
                     Align::Left,
@@ -1343,45 +1490,48 @@ impl Marks<'_> {
         }
     }
 
+    fn click_ripple(&mut self, (x, y): (f32, f32), progress: f32) {
+        let s = self.scale;
+        let t = progress.clamp(0.0, 1.0);
+        let fade = (1.0 - t).max(0.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        if let Some(flash) = PathBuilder::from_circle(x, y, (8.0 + 18.0 * eased) * s) {
+            self.mark(&flash, 2.);
+            fill(self.pixels, &flash, alpha(EMERALD, 0.26 * fade * fade));
+        }
+        if let Some(outer) = PathBuilder::from_circle(x, y, (8.0 + 28.0 * eased) * s) {
+            self.mark(&outer, 4.);
+            stroke(self.pixels, &outer, alpha(COAL, 0.75 * fade), 4.5 * s);
+            stroke(self.pixels, &outer, alpha(EMERALD, fade), 2.6 * s);
+        }
+        if let Some(inner) = PathBuilder::from_circle(x, y, (5.0 + 18.0 * eased) * s) {
+            self.mark(&inner, 2.);
+            stroke(self.pixels, &inner, alpha(PURE_WHITE, 0.9 * fade), 1.6 * s);
+        }
+    }
+
     fn target(&mut self, b: Option<Rect>, (x, y): (f32, f32), opacity: f32) {
         let s = self.scale;
-        if let Some(rect) = b {
-            if let Some(path) = rounded(rect, 8. * s) {
-                self.mark(&path, 3.);
-                fill(self.pixels, &path, alpha(GLASS_GLOW, opacity * 0.08));
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(SOFT_SHADOW, opacity * 0.18),
-                    2.6 * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_LINE, opacity * 0.85),
-                    1.4 * s,
-                );
-            }
-        } else if let Some(path) = PathBuilder::from_circle(x, y, 21.0 * s) {
-            self.mark(&path, 4.);
+        if let Some(rect) = b
+            && let Some(path) = rounded(rect, hud_control::TARGET_BOX_RADIUS_PT * s)
+        {
+            self.mark(&path, 3.);
+            fill(self.pixels, &path, alpha(EMERALD, opacity * 0.06));
             stroke(
                 self.pixels,
                 &path,
-                alpha(GLASS_GLOW, opacity * 0.22),
-                4. * s,
+                alpha(EMERALD, opacity),
+                hud_control::TARGET_BOX_STROKE_PT * s,
             );
-            stroke(
-                self.pixels,
-                &path,
-                alpha(SOFT_SHADOW, opacity * 0.18),
-                2.4 * s,
-            );
-            stroke(
-                self.pixels,
-                &path,
-                alpha(GLASS_LINE, opacity * 0.78),
-                1.35 * s,
-            );
+        }
+        // Subtle emerald click-point dot + translucent outer ring.
+        if let Some(ring) = PathBuilder::from_circle(x, y, 9.0 * s) {
+            self.mark(&ring, 2.);
+            fill(self.pixels, &ring, alpha(EMERALD, opacity * 0.20));
+        }
+        if let Some(dot) = PathBuilder::from_circle(x, y, 3.5 * s) {
+            self.mark(&dot, 1.);
+            fill(self.pixels, &dot, alpha(EMERALD, opacity));
         }
     }
 }
@@ -1478,6 +1628,31 @@ impl Renderer {
                 ..r
             });
             marks.target(b, point(target.point), opacity);
+            // Non-overlapping DeskDive · Clicking micro-tag anchored 5px below target box.
+            if let Some(local_box) = b {
+                let tag_text = "DeskDive · Clicking";
+                let local_workspace = Rect {
+                    x: 0,
+                    y: 0,
+                    width: workspace.width,
+                    height: workspace.height,
+                };
+                let (tw, th) =
+                    label_size(&mut self.fonts, tag_text, s * 0.85, local_workspace, true);
+                let tag_rect = hud_control::micro_tag_rect(local_box, local_workspace, tw, th, s);
+                if let Some(tag_path) = rounded(tag_rect, 6.0 * s) {
+                    marks.mark(&tag_path, 2.);
+                    fill(marks.pixels, &tag_path, alpha(EMERALD, opacity));
+                    self.text(
+                        marks.pixels,
+                        tag_rect,
+                        tag_text,
+                        alpha(PURE_WHITE, opacity),
+                        (11.0 * s, Weight::SEMIBOLD, Align::Center),
+                        false,
+                    );
+                }
+            }
         }
         if let Some((from, to)) = cues.drag {
             let (x, y) = point(from);
@@ -1493,7 +1668,7 @@ impl Renderer {
             marks.ring((u, v), 8., 1.);
         }
         if let Some((p, t)) = cues.ripple {
-            marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
+            marks.click_ripple(point(p), t);
         }
         if let Some(text) = &cues.shortcut {
             let mut badge = layout.badge(&mut self.fonts, text);
@@ -1517,6 +1692,372 @@ impl Renderer {
             self.clip_outputs(marks.pixels, workspace, &marks.damage);
         }
         marks.damage
+    }
+
+    /// Render a crisp, click-through screen-edge border while DeskDive is actively
+    /// driving (`Working` = emerald) or yielded to the user (`Paused` = amber).
+    /// Drawn on the capture-excluded HUD canvas so it never appears in screenshots.
+    pub(crate) fn render_active_control_border(
+        &self,
+        pixels: &mut Pixmap,
+        workspace: Rect,
+        fallback_scale: f32,
+        paused: bool,
+    ) {
+        let color = if paused { ANNOTATE_AMBER } else { EMERALD };
+        let rects: Vec<(Rect, f32)> = if self.displays.is_empty() {
+            vec![(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: workspace.width,
+                    height: workspace.height,
+                },
+                fallback_scale,
+            )]
+        } else {
+            self.displays
+                .iter()
+                .filter_map(|m| {
+                    let b = layout::intersection(m.bounds, workspace)?;
+                    Some((
+                        Rect {
+                            x: b.x - workspace.x,
+                            y: b.y - workspace.y,
+                            width: b.width,
+                            height: b.height,
+                        },
+                        (m.scale_factor as f32).clamp(0.5, 3.0),
+                    ))
+                })
+                .collect()
+        };
+        for (area, s) in rects {
+            let glow_inset = (3.5 * s).round().max(2.0) as u32;
+            let edge_inset = (1.5 * s).round().max(1.0) as u32;
+            if let Some(glow) = rounded(inset(area, glow_inset, glow_inset), 10.0 * s) {
+                stroke(pixels, &glow, alpha(color, 0.24), 7.0 * s);
+            }
+            if let Some(edge) = rounded(inset(area, edge_inset, edge_inset), 10.0 * s) {
+                stroke(pixels, &edge, alpha(color, 0.90), 2.5 * s);
+            }
+        }
+    }
+
+    /// Render a window-level attention outline ("Needs you in <app>") around a
+    /// specific window's live bounds, with a crisp top-edge badge. Click-through
+    /// and capture-excluded.
+    pub(crate) fn render_window_attention(
+        &mut self,
+        pixels: &mut Pixmap,
+        attention: &surfaces::WindowAttention,
+        workspace: Rect,
+        scale: f32,
+    ) {
+        let Some(clipped) = layout::intersection(attention.bounds, workspace) else {
+            return;
+        };
+        if clipped.width < 12 || clipped.height < 12 {
+            return;
+        }
+        let s = scale.clamp(0.5, 3.0);
+        let local = Rect {
+            x: clipped.x - workspace.x,
+            y: clipped.y - workspace.y,
+            width: clipped.width,
+            height: clipped.height,
+        };
+        let glow_inset = (2.0 * s).round().max(1.0) as u32;
+        if let Some(glow) = rounded(inset(local, glow_inset, glow_inset), 12.0 * s) {
+            stroke(pixels, &glow, alpha(ANNOTATE_AMBER, 0.30), 8.0 * s);
+        }
+        if let Some(edge) = rounded(inset(local, 1, 1), 12.0 * s) {
+            stroke(pixels, &edge, alpha(ANNOTATE_AMBER, 0.95), 3.0 * s);
+        }
+
+        let badge_label = format!("● {}", attention.badge_text());
+        let pad_x = (12.0 * s).round() as u32;
+        let badge_h = (28.0 * s).round() as u32;
+        let est_w = ((badge_label.chars().count() as f32) * 7.4 * s).round() as u32 + pad_x * 2;
+        let max_w = workspace.width.saturating_sub((24.0 * s).round() as u32).max(badge_h);
+        let badge_w = est_w.clamp((110.0 * s).round() as u32, max_w);
+        let ideal_x = local.x + (local.width as i32 - badge_w as i32) / 2;
+        let max_x = (workspace.width as i32 - badge_w as i32 - (8.0 * s).round() as i32).max(8);
+        let badge_x = ideal_x.clamp((8.0 * s).round() as i32, max_x);
+        let ideal_y = local.y - (badge_h as i32 / 2);
+        let min_y = (8.0 * s).round() as i32;
+        let max_y = (workspace.height as i32 - badge_h as i32 - min_y).max(min_y);
+        let badge_y = ideal_y.clamp(min_y, max_y);
+        let badge = Rect {
+            x: badge_x,
+            y: badge_y,
+            width: badge_w,
+            height: badge_h,
+        };
+        if let Some(path) = rounded(badge, (badge_h as f32) * 0.5) {
+            fill(pixels, &path, NOTE_BG);
+            stroke(pixels, &path, alpha(ANNOTATE_AMBER, 0.95), 1.5 * s);
+        }
+        let text_rect = Rect {
+            x: badge.x + pad_x as i32,
+            y: badge.y + (5.0 * s).round() as i32,
+            width: badge.width.saturating_sub(pad_x * 2),
+            height: badge.height.saturating_sub((10.0 * s).round() as u32),
+        };
+        self.text(
+            pixels,
+            text_rect,
+            &badge_label,
+            ANNOTATE_AMBER,
+            (12.0 * s, Weight::SEMIBOLD, Align::Center),
+            false,
+        );
+    }
+
+    /// Render the Pause & Annotate overlay (warm-amber screen-edge border,
+    /// drag selection rectangle with corner handles, and anchored "You · Note" bubble).
+    pub(crate) fn render_pause_annotate(
+        &mut self,
+        pixels: &mut Pixmap,
+        session: &surfaces::PauseAnnotateSession,
+        workspace: Rect,
+        scale: f32,
+    ) {
+        if !session.is_active() {
+            return;
+        }
+        let local_ws = Rect {
+            x: 0,
+            y: 0,
+            width: workspace.width,
+            height: workspace.height,
+        };
+        // Subtle 2px warm-amber screen-edge border indicating annotation capture mode.
+        if let Some(edge) = rounded(inset(local_ws, 1, 1), 2.0 * scale) {
+            stroke(pixels, &edge, alpha(ANNOTATE_AMBER, 0.75), 2.0 * scale);
+        }
+        if let Some(sel) = session.current_selection(workspace) {
+            let local_sel = Rect {
+                x: sel.x.saturating_sub(workspace.x),
+                y: sel.y.saturating_sub(workspace.y),
+                width: sel.width,
+                height: sel.height,
+            };
+            if let Some(path) = rounded(local_sel, 6.0 * scale) {
+                fill(pixels, &path, alpha(ANNOTATE_AMBER, 0.08));
+                stroke(pixels, &path, ANNOTATE_AMBER, 2.0 * scale);
+            }
+            // Crisp corner handles on the selection rectangle.
+            let r = 3.5 * scale;
+            let corners = [
+                (local_sel.x as f32, local_sel.y as f32),
+                (
+                    (local_sel.x + local_sel.width as i32) as f32,
+                    local_sel.y as f32,
+                ),
+                (
+                    local_sel.x as f32,
+                    (local_sel.y + local_sel.height as i32) as f32,
+                ),
+                (
+                    (local_sel.x + local_sel.width as i32) as f32,
+                    (local_sel.y + local_sel.height as i32) as f32,
+                ),
+            ];
+            for (cx, cy) in corners {
+                if let Some(handle) = PathBuilder::from_circle(cx, cy, r) {
+                    fill(pixels, &handle, PURE_WHITE);
+                    stroke(pixels, &handle, ANNOTATE_AMBER, 1.5 * scale);
+                }
+            }
+            if let surfaces::PauseAnnotateSession::Composing { note, .. } = session {
+                let card_w = (320.0 * scale).round() as u32;
+                let card_h = (84.0 * scale).round() as u32;
+                let bubble =
+                    surfaces::clamped_callout_rect(Some(local_sel), local_ws, card_w, card_h, scale);
+                if let Some(card_path) = rounded(bubble, 12.0 * scale) {
+                    fill(pixels, &card_path, NOTE_BG);
+                    stroke(pixels, &card_path, alpha(ANNOTATE_AMBER, 0.45), 1.2 * scale);
+                }
+                let header = Rect {
+                    x: bubble.x + (12.0 * scale).round() as i32,
+                    y: bubble.y + (8.0 * scale).round() as i32,
+                    width: bubble.width.saturating_sub((24.0 * scale).round() as u32),
+                    height: (18.0 * scale).round() as u32,
+                };
+                self.text(
+                    pixels,
+                    header,
+                    "● You · Note",
+                    ANNOTATE_AMBER,
+                    (11.5 * scale, Weight::SEMIBOLD, Align::Left),
+                    false,
+                );
+                let body_rect = Rect {
+                    x: header.x,
+                    y: header.y + header.height as i32 + (4.0 * scale).round() as i32,
+                    width: header.width,
+                    height: bubble.height.saturating_sub((36.0 * scale).round() as u32),
+                };
+                let body_text = if note.trim().is_empty() {
+                    "Type a note for DeskDive…"
+                } else {
+                    note.as_str()
+                };
+                self.text(
+                    pixels,
+                    body_rect,
+                    body_text,
+                    NOTE_INK,
+                    (12.5 * scale, Weight::NORMAL, Align::Left),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Lay out a Synchronized Agent Note body with word wrapping at 12.5pt.
+    fn agent_note_body_buffer(&mut self, text: &str, width: u32, scale: f32) -> Buffer {
+        let mut buffer =
+            Buffer::new_empty(Metrics::new(12.5 * scale, (18.0 * scale).round().max(1.0)));
+        buffer.set_size(Some(width.max(1) as f32), None);
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        buffer.set_text(
+            text,
+            &Attrs::new().weight(Weight::NORMAL),
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+    }
+
+    /// Workspace-local rectangles of the annotation label pills in `scene`,
+    /// matching the geometry used by `annotations`.
+    pub(crate) fn annotation_label_rects(
+        &mut self,
+        scene: &Scene,
+        workspace: Rect,
+        fallback_scale: f32,
+    ) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for shape in &scene.shapes {
+            let OverlayShape::Label { at, text } = shape else {
+                continue;
+            };
+            let Ok(anchor) = at.to_pixel(scene.bounds) else {
+                continue;
+            };
+            if !workspace.contains(anchor.0, anchor.1) {
+                continue;
+            }
+            let (x, y) = (anchor.0 - workspace.x, anchor.1 - workspace.y);
+            let scale = self.scale_at(anchor, fallback_scale);
+            let area = self.area(workspace, anchor);
+            let (width, height) = label_size(&mut self.fonts, text, scale, area, false);
+            out.push(Rect {
+                x: x.clamp(area.x, area.x + (area.width - width) as i32),
+                y: y.clamp(area.y, area.y + (area.height - height) as i32),
+                width,
+                height,
+            });
+        }
+        out
+    }
+
+    /// Render a Synchronized Agent On-Screen Note card with optional
+    /// orthogonal emerald leader line and viewport clamping. The card is placed
+    /// beside its anchor (right, else left, else below/above) so it never covers
+    /// the anchor, its micro-tag, or annotation label pills in `avoid`.
+    pub(crate) fn render_agent_note(
+        &mut self,
+        pixels: &mut Pixmap,
+        note: &surfaces::AgentNote,
+        workspace: Rect,
+        scale: f32,
+        avoid: &[Rect],
+    ) {
+        let local_ws = Rect {
+            x: 0,
+            y: 0,
+            width: workspace.width,
+            height: workspace.height,
+        };
+        let local_anchor = note.anchor.map(|a| Rect {
+            x: a.x.saturating_sub(workspace.x),
+            y: a.y.saturating_sub(workspace.y),
+            width: a.width,
+            height: a.height,
+        });
+        let card_w = (310.0 * scale).round() as u32;
+        let inset_x = (14.0 * scale).round() as u32 + (12.0 * scale).round() as u32;
+        let body_w = card_w.saturating_sub(inset_x).max(1);
+        let mut body_buffer = self.agent_note_body_buffer(&note.body, body_w, scale);
+        let body_h = body_buffer
+            .layout_runs()
+            .last()
+            .map_or(0, |r| (r.line_top + r.line_height).ceil() as u32);
+        // Top pad 10 + header 18 + gap 4 + body + bottom pad 12.
+        let card_h = ((44.0 * scale).round() as u32 + body_h).max((64.0 * scale).round() as u32);
+        let (card, side) =
+            surfaces::agent_note_rect(local_anchor, local_ws, card_w, card_h, scale, avoid);
+
+        if let Some(anchor) = local_anchor {
+            let points = surfaces::agent_note_leader(anchor, card, side);
+            for pair in points.windows(2) {
+                if let Some(seg) = line_path(pair[0], pair[1]) {
+                    stroke(pixels, &seg, alpha(EMERALD, 0.7), 1.2 * scale);
+                }
+            }
+        }
+
+        if let Some(card_path) = rounded(card, 12.0 * scale) {
+            fill(pixels, &card_path, NOTE_BG);
+            stroke(pixels, &card_path, alpha(EMERALD, 0.35), 1.2 * scale);
+        }
+        let accent_bar = Rect {
+            x: card.x + 1,
+            y: card.y + (8.0 * scale).round() as i32,
+            width: (3.0 * scale).round().max(2.0) as u32,
+            height: card.height.saturating_sub((16.0 * scale).round() as u32),
+        };
+        if let Some(bar_path) = rounded(accent_bar, 2.0 * scale) {
+            fill(pixels, &bar_path, EMERALD);
+        }
+        let header_text = match note.step_label.as_deref() {
+            Some(step) => format!("● Agent note · {step}"),
+            None => "● Agent note".to_owned(),
+        };
+        let header = Rect {
+            x: card.x + (14.0 * scale).round() as i32,
+            y: card.y + (10.0 * scale).round() as i32,
+            width: card.width.saturating_sub((26.0 * scale).round() as u32),
+            height: (18.0 * scale).round() as u32,
+        };
+        self.text(
+            pixels,
+            header,
+            &header_text,
+            EMERALD,
+            (11.5 * scale, Weight::SEMIBOLD, Align::Left),
+            false,
+        );
+        let body = Rect {
+            x: header.x,
+            y: header.y + header.height as i32 + (4.0 * scale).round() as i32,
+            width: header.width,
+            height: card
+                .height
+                .saturating_sub((32.0 * scale).round() as u32)
+                .saturating_sub(header.height),
+        };
+        draw_buffer(
+            (&mut self.fonts, &mut self.cache),
+            pixels,
+            body,
+            NOTE_INK,
+            &mut body_buffer,
+        );
     }
 }
 
@@ -1855,5 +2396,72 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn pill_renders_custom_idle_status_override() {
+        let mut renderer = Renderer::new();
+        let scene = Scene {
+            revision: 1,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+            },
+            shapes: vec![],
+            pill: PillState::Ready,
+        };
+        let layout = PillLayout::layout_with_status(
+            &scene,
+            scene.bounds,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut renderer.fonts,
+            true,
+            None,
+            Some("Armed / Idle · Last: click · 4s ago"),
+        );
+        let pixmap = renderer
+            .pill(&scene.pill, &layout, "", None)
+            .expect("pill renders custom idle status");
+        assert_eq!(pixmap.width(), layout.bounds.width);
+        assert_eq!(pixmap.height(), layout.bounds.height);
+    }
+
+    #[test]
+    fn window_attention_draws_target_perimeter_without_full_screen_edge() {
+        let mut renderer = Renderer::new();
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let mut pixels = raster(workspace).expect("workspace pixmap");
+        let attention = surfaces::WindowAttention {
+            bounds: Rect {
+                x: 150,
+                y: 120,
+                width: 400,
+                height: 300,
+            },
+            app: Some("Mail".into()),
+            label: Some("Needs you in Mail".into()),
+        };
+        renderer.render_window_attention(&mut pixels, &attention, workspace, 1.0);
+
+        let alpha_at = |x: u32, y: u32| -> u8 {
+            let idx = ((y * workspace.width + x) * 4 + 3) as usize;
+            pixels.data()[idx]
+        };
+        // Outer display corners must stay transparent (window-level, NOT full-screen edge).
+        assert_eq!(alpha_at(2, 2), 0);
+        assert_eq!(alpha_at(797, 597), 0);
+        // Target window left and bottom edges must be painted.
+        assert!(alpha_at(151, 270) > 120, "left window edge should be drawn");
+        assert!(alpha_at(350, 418) > 120, "bottom window edge should be drawn");
+        // Top-edge badge centered at x=350, y=120 must be painted.
+        assert!(alpha_at(350, 120) > 120, "top-edge badge should be drawn");
     }
 }

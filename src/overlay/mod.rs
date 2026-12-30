@@ -7,8 +7,10 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod bubbles;
 pub mod companion;
 mod fake;
+pub mod hud_control;
 pub mod hud_snapshot;
 mod layout;
 #[cfg(target_os = "macos")]
@@ -16,6 +18,7 @@ mod macos;
 mod native;
 pub mod panel;
 mod render;
+pub mod surfaces;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
@@ -29,9 +32,13 @@ pub use fake::{FakeOverlay, NoopOverlay};
 pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 #[cfg(target_os = "macos")]
 pub use macos::run_with_appkit;
-pub use native::NativeOverlay;
 #[cfg(target_os = "linux")]
 pub use native::NativeOverlay as X11Overlay;
+pub use native::{
+    NativeOverlay, dismiss_live_hud, emit_live_hud_cue, ensure_live_hud_visible,
+    publish_live_agent_note, publish_live_window_attention, set_live_hud_activity,
+    set_live_hud_model, set_live_hud_paused, set_live_hud_status,
+};
 pub use panel::PanelAction;
 pub use render::RenderedScene;
 
@@ -219,6 +226,18 @@ pub struct HudContext {
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
     pub presentation: HudPresentation,
+    /// Live human-readable action readout shown in the active HUD pill and drawer.
+    pub action_readout: Option<std::sync::Arc<str>>,
+    /// Most recently completed action shown on line 1 of the expanded drawer log.
+    pub last_completed_action: Option<std::sync::Arc<str>>,
+    /// Snapshot of queued follow-up tasks rendered in the expanded drawer (`QUEUE · N`).
+    pub queued_tasks: Vec<hud_control::QueuedTask>,
+    /// Whether the Expanded Drawer + Task Queue is currently expanded.
+    pub drawer_expanded: bool,
+    /// Active Pause & Annotate capture session (warm-amber border, drag rect, You · Note bubble).
+    pub pause_annotate: surfaces::PauseAnnotateSession,
+    /// Currently visible Synchronized Agent On-Screen Note.
+    pub agent_note: Option<surfaces::AgentNote>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -977,6 +996,229 @@ pub enum OverlayEvent {
     CancelEdit,
     SubmitCommand(String),
     ResumeClicked,
+    /// Immediately pauses automation (and cancels any pending confirm gate), handing control to user.
+    TakeControlClicked,
+    /// Pauses automation and enters Pause & Annotate mode.
+    PauseAndAnnotateClicked,
+    /// Toggles between the compact active pill and the Expanded Drawer + Task Queue.
+    ToggleDrawerClicked,
+    /// Toggles voice input or surfaces a voice-unavailable notice.
+    VoiceToggleClicked,
+    /// Enqueues a follow-up task into the FIFO TaskQueue from the expanded drawer.
+    QueueTaskSubmitted(String),
+    /// Removes a queued task by ID from the FIFO TaskQueue in the expanded drawer.
+    QueueTaskRemoved(u64),
+    /// User clicked "Send & Resume" in Pause & Annotate with `{ rect, note }`.
+    AnnotationSubmitted(surfaces::AnnotationPayload),
+    /// User pressed Cancel / Esc in Pause & Annotate (keeps session paused).
+    AnnotationCancelled,
+    /// Toggle floating Teleprompter NSPanel visibility.
+    TeleprompterToggle,
+    /// Load a local script/notes file into the floating Teleprompter NSPanel.
+    TeleprompterLoadFile(std::path::PathBuf),
+    /// Load inline text into the floating Teleprompter NSPanel.
+    TeleprompterLoadText {
+        title: String,
+        content: String,
+    },
+}
+
+/// Safe Rust bridge to the native macOS floating Teleprompter NSPanel (excluded from ScreenCaptureKit).
+pub fn sync_teleprompter_panel(state: &surfaces::TeleprompterState) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn deskdive_teleprompter_show_text(
+                title_utf8: *const std::ffi::c_char,
+                body_utf8: *const std::ffi::c_char,
+            );
+            fn deskdive_teleprompter_set_playing(playing: bool);
+            fn deskdive_teleprompter_set_speed(speed: f64);
+            fn deskdive_teleprompter_set_font_size(pt: f64);
+            fn deskdive_teleprompter_hide();
+        }
+        unsafe {
+            if !state.visible {
+                deskdive_teleprompter_hide();
+                return;
+            }
+            if let (Ok(title), Ok(body)) = (
+                CString::new(state.source_name.as_str()),
+                CString::new(state.full_text()),
+            ) {
+                deskdive_teleprompter_show_text(title.as_ptr(), body.as_ptr());
+                deskdive_teleprompter_set_speed(f64::from(state.speed));
+                deskdive_teleprompter_set_font_size(f64::from(state.font_size_pt));
+                deskdive_teleprompter_set_playing(state.playing);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+    }
+}
+
+#[cfg(target_os = "macos")]
+static BUBBLE_DISMISS_HANDLER: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static BUBBLE_REPLY_HANDLER: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(String, String) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_bubble_dismiss(id_utf8: *const std::ffi::c_char) {
+    let id = if id_utf8.is_null() {
+        None
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(id_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        (!s.is_empty()).then_some(s)
+    };
+    if let Ok(guard) = BUBBLE_DISMISS_HANDLER.lock()
+        && let Some(cb) = guard.as_ref().cloned()
+    {
+        drop(guard);
+        cb(id);
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_bubble_reply(
+    id_utf8: *const std::ffi::c_char,
+    text_utf8: *const std::ffi::c_char,
+) {
+    if id_utf8.is_null() || text_utf8.is_null() {
+        return;
+    }
+    let id = unsafe { std::ffi::CStr::from_ptr(id_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    let text = unsafe { std::ffi::CStr::from_ptr(text_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    if id.trim().is_empty() || text.trim().is_empty() {
+        return;
+    }
+    if let Ok(guard) = BUBBLE_REPLY_HANDLER.lock()
+        && let Some(cb) = guard.as_ref().cloned()
+    {
+        drop(guard);
+        cb(id, text);
+    }
+}
+
+/// Register a callback invoked whenever the user clicks `×` or `Dismiss all` on the
+/// native floating macOS message bubbles panel.
+pub fn set_bubble_dismiss_handler(cb: impl Fn(Option<String>) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_bubbles_set_dismiss_cb(
+                cb: Option<extern "C" fn(*const std::ffi::c_char)>,
+            );
+        }
+        if let Ok(mut guard) = BUBBLE_DISMISS_HANDLER.lock() {
+            *guard = Some(std::sync::Arc::new(cb));
+        }
+        unsafe { deskdive_bubbles_set_dismiss_cb(Some(on_native_bubble_dismiss)) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cb;
+    }
+}
+
+/// Register a callback invoked whenever the user submits a reply from any native
+/// floating macOS message bubble (`(bubble_id, reply_text)`).
+pub fn set_bubble_reply_handler(cb: impl Fn(String, String) + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_bubbles_set_reply_cb(
+                cb: Option<extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char)>,
+            );
+        }
+        if let Ok(mut guard) = BUBBLE_REPLY_HANDLER.lock() {
+            *guard = Some(std::sync::Arc::new(cb));
+        }
+        unsafe { deskdive_bubbles_set_reply_cb(Some(on_native_bubble_reply)) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cb;
+    }
+}
+
+/// Walk the current process's parent PID chain on macOS to find the owning GUI app
+/// (e.g. Antigravity, Codex, WezTerm, Cursor, Claude) for zero-config idle-bubble focus.
+pub fn resolve_parent_gui_app() -> Option<(u32, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn deskdive_resolve_parent_gui_app(
+                start_pid: i32,
+                out_pid: *mut u32,
+                out_name: *mut std::ffi::c_char,
+                out_name_cap: usize,
+            ) -> bool;
+        }
+        let mut pid: u32 = 0;
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            deskdive_resolve_parent_gui_app(
+                std::process::id() as i32,
+                &mut pid,
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len(),
+            )
+        };
+        if ok && pid > 0 {
+            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const std::ffi::c_char) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if !name.is_empty() {
+                return Some((pid, name));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Sync the live native floating stack of dismissible message bubbles on macOS
+/// (capture-excluded, non-activating NSPanel).
+pub fn sync_live_bubbles(bubbles: &[bubbles::MessageBubble]) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn deskdive_bubbles_sync(bubbles_json_utf8: *const std::ffi::c_char);
+            fn deskdive_bubbles_hide();
+        }
+        if bubbles.is_empty() {
+            unsafe { deskdive_bubbles_hide() };
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(bubbles)
+            && let Ok(cstr) = CString::new(json)
+        {
+            unsafe { deskdive_bubbles_sync(cstr.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bubbles;
+    }
 }
 
 #[derive(Debug, Error)]

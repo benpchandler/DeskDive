@@ -117,6 +117,16 @@ impl Owner {
         {
             self.report_error(error);
         }
+        // Automatically start the next queued task in FIFO order once the active task finishes.
+        if was_running
+            && matches!(self.status.state, Ready | Listening)
+            && self.remote.edit_destination == crate::host::CommandDestination::LocalBrain
+            && let Some(next) = self.task_queue.pop_next()
+        {
+            self.last_completed_action = self.action_readout.take();
+            self.command(CommandOrigin::LocalText, next.prompt, None)
+                .await;
+        }
     }
 
     pub(super) async fn reset_session(
@@ -215,8 +225,13 @@ impl Owner {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
+            self.auto_resume_at = None;
+            self.takeover_until = None;
             self.motion.clear();
             self.authority.reactivate();
+            if self.uses_resident_hud() {
+                let _ = crate::hud_session::notify_paused_default(false, None);
+            }
             if let Some(pause_id) = self.pause.take() {
                 self.emit(SessionFact::SessionResumed {
                     pause_id,
@@ -431,6 +446,7 @@ impl Owner {
                 self.interrupted(InterventionKind::Paused { pause_id, origin });
             } else {
                 self.pause = None;
+                self.auto_resume_at = None;
             }
             self.emit(SessionFact::AuthorityRevoked { epoch });
             self.voice_grant = None;
@@ -941,7 +957,7 @@ impl Step {
             Update::Ready(Action::Scroll { .. }) => A::Scroll,
             Update::Ready(Action::Key { .. }) => A::Key,
             Update::Ready(Action::Text(_)) => A::Text,
-            Update::Ready(Action::Wait(_)) => A::Wait,
+            Update::Ready(Action::Wait(_) | Action::WaitUntil { .. }) => A::Wait,
             Update::Ready(Action::Inspect { .. }) => A::Inspect,
             Update::SemanticAction { intent, .. } => match intent.to_ascii_lowercase().as_str() {
                 "open_url" | "launch_app" => A::Launch,

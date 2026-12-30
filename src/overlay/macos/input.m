@@ -4,7 +4,7 @@
 
 // All calls (including asynchronous input-method callbacks) run on the main
 // thread. The receiver copies the bytes and updates the document synchronously.
-enum { DDMark = 1, DDInsert, DDUnmark, DDCancel, DDDelete, DDEnter };
+enum { DDMark = 1, DDInsert, DDUnmark, DDCancel, DDDelete, DDEnter, DDToggleLauncher };
 typedef void (*DDInput)(const void *, NSWindow *, unsigned, const char *, NSUInteger, NSRange, NSRange);
 static const NSRange unspecified = {NSNotFound, 0};
 
@@ -17,6 +17,7 @@ static const NSRange unspecified = {NSNotFound, 0};
     NSRange marked, selection;
     NSRect candidate;
     BOOL handlingKey, consumed;
+    NSVisualEffectView *backdrop;
 }
 @end
 
@@ -57,6 +58,13 @@ static const NSRange unspecified = {NSNotFound, 0};
 }
 
 - (void)keyDown:(NSEvent *)event {
+    // Option+Space toggles or focuses the DeskDive Launcher / Idle pill.
+    if (event.keyCode == 49 && (event.modifierFlags & NSEventModifierFlagOption) != 0) {
+        if (send) {
+            send(context, self.window, DDToggleLauncher, "", 0, unspecified, unspecified);
+        }
+        return;
+    }
     if (!active) return;
     // Escape discards instead of accepting via unmarkText. The physical
     // interruption monitor receives the Quartz event independently.
@@ -131,7 +139,35 @@ void deskdive_input_install(NSWindow *window, const void *context, DDInput send)
     view->send = send;
     view->document = @"";
     view->marked = unspecified;
+    view->backdrop = nil;
     window.contentView = view;
+}
+
+void deskdive_panel_apply_vibrancy(NSWindow *window, double corner_radius, NSView *content) {
+    DeskDiveInputView *view = (DeskDiveInputView *)window.contentView;
+    if (!view) return;
+    view.wantsLayer = YES;
+    if (view.layer) {
+        view.layer.cornerRadius = corner_radius;
+        view.layer.masksToBounds = YES;
+        view.layer.borderWidth = 1.0;
+        view.layer.borderColor = [[NSColor colorWithCalibratedWhite:0.0 alpha:0.08] CGColor];
+    }
+    if (!view->backdrop) {
+        NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:view.bounds];
+        fx.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        fx.material = NSVisualEffectMaterialPopover;
+        fx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        fx.state = NSVisualEffectStateActive;
+        fx.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        view->backdrop = fx;
+    }
+    view->backdrop.frame = view.bounds;
+    if (content) {
+        view.subviews = @[view->backdrop, content];
+    } else {
+        view.subviews = @[view->backdrop];
+    }
 }
 
 void deskdive_input_sync(NSWindow *window, const char *bytes, NSUInteger length,
@@ -160,4 +196,80 @@ bool deskdive_input_focus(NSWindow *window, bool editing, bool discard) {
     if (![window makeFirstResponder:editing ? view : nil]) return false;
     if (editing) [view.inputContext invalidateCharacterCoordinates];
     return true;
+}
+
+typedef void (*DDPanelDismissCallback)(void);
+static id gPanelGlobalMonitor = nil;
+static id gPanelLocalMonitor = nil;
+static DDPanelDismissCallback gPanelDismissCb = NULL;
+static __weak NSWindow *gTrackedPanelWindow = nil;
+static __weak NSWindow *gTrackedPillWindow = nil;
+
+static void dd_fire_panel_dismiss(void) {
+    DDPanelDismissCallback cb = gPanelDismissCb;
+    if (cb) {
+        cb();
+    }
+}
+
+static BOOL dd_point_in_window(NSPoint screenPt, NSWindow *win) {
+    if (!win || !win.isVisible) return NO;
+    return NSPointInRect(screenPt, win.frame);
+}
+
+// Install or tear down lightweight global + local event monitors while the Quick Panel
+// popover is open so clicking anywhere outside it or pressing Escape dismisses it cleanly.
+void deskdive_panel_dismiss_monitor_set(
+    bool active,
+    NSWindow *panel_win,
+    NSWindow *pill_win,
+    DDPanelDismissCallback cb
+) {
+    if (!active) {
+        if (gPanelGlobalMonitor) {
+            [NSEvent removeMonitor:gPanelGlobalMonitor];
+            gPanelGlobalMonitor = nil;
+        }
+        if (gPanelLocalMonitor) {
+            [NSEvent removeMonitor:gPanelLocalMonitor];
+            gPanelLocalMonitor = nil;
+        }
+        gPanelDismissCb = NULL;
+        gTrackedPanelWindow = nil;
+        gTrackedPillWindow = nil;
+        return;
+    }
+
+    gTrackedPanelWindow = panel_win;
+    gTrackedPillWindow = pill_win;
+    gPanelDismissCb = cb;
+    if (gPanelGlobalMonitor || gPanelLocalMonitor) {
+        return;
+    }
+
+    NSEventMask globalMask =
+        NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskKeyDown;
+    gPanelGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:globalMask
+                                                                 handler:^(NSEvent *event) {
+        if (event.type == NSEventTypeKeyDown) {
+            if (event.keyCode == 53) {
+                dd_fire_panel_dismiss();
+            }
+            return;
+        }
+        NSPoint loc = [NSEvent mouseLocation];
+        if (!dd_point_in_window(loc, gTrackedPanelWindow) &&
+            !dd_point_in_window(loc, gTrackedPillWindow)) {
+            dd_fire_panel_dismiss();
+        }
+    }];
+
+    gPanelLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                               handler:^NSEvent *(NSEvent *event) {
+        if (event.keyCode == 53) {
+            dd_fire_panel_dismiss();
+            return nil;
+        }
+        return event;
+    }];
 }

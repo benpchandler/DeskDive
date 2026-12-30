@@ -825,7 +825,7 @@ async fn pointer_motion_does_not_paint_a_cursor_and_ripple_restores_the_guide() 
     feedback(&hud, 0, 1, HudCueKind::Click { at: (-265, 200) });
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    tokio::time::advance(Duration::from_millis(320)).await;
+    tokio::time::advance(Duration::from_millis(900)).await;
     hud.poll().unwrap();
     assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
 }
@@ -910,12 +910,12 @@ async fn cursor_does_not_reupload_a_stationary_target_and_completed_marks_expire
     }
     assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), locked.data());
     feedback(&hud, 7, 3, HudCueKind::ActionFinished);
-    tokio::time::advance(Duration::from_millis(220)).await;
+    tokio::time::advance(Duration::from_millis(850)).await;
     hud.poll().unwrap();
     let faded = hud.windows.canvas.as_ref().unwrap();
     assert_eq!(faded.pixel(180, 220).unwrap().alpha(), 0);
     assert!(faded.data().iter().any(|v| *v != 0));
-    tokio::time::advance(Duration::from_millis(880)).await;
+    tokio::time::advance(Duration::from_millis(300)).await;
     hud.poll().unwrap();
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
@@ -1115,20 +1115,21 @@ async fn full_frame_surfaces_show_one_finite_ripple_without_following_pointer() 
     hud.windows.full_frames_only = true;
     show(&mut hud, PillState::Running);
     feedback(&hud, 7, 1, HudCueKind::Click { at: (-140, 200) });
-    for i in 0..7 {
-        hud.windows.pointer = Some((-20 - i, 210));
+    let active_frames = (900_u64 / FRAME.as_millis() as u64) as usize;
+    for i in 0..active_frames {
+        hud.windows.pointer = Some((-20 - i as i32, 210));
         tokio::time::advance(FRAME).await;
         hud.poll().unwrap();
     }
-    assert_eq!(hud.windows.uploads, 8);
-    assert_eq!(hud.windows.canvas_updates, 8);
+    assert_eq!(hud.windows.uploads, active_frames + 1);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 1);
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 9);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 2);
     assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    assert_eq!(hud.windows.canvas_updates, 9);
+    assert_eq!(hud.windows.canvas_updates, active_frames + 2);
 }
 
 #[test]
@@ -3568,4 +3569,145 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     assert!(rows(&before, 60, 300) != rows(after, 60, 300));
     let bottom = before.height() as usize;
     assert!(rows(&before, bottom - 50, bottom) == rows(after, bottom - 50, bottom));
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_hud_session_cues_render_target_trail_and_click_ripple_while_ready() {
+    let mut hud = live_hud();
+    hud.request(Command::SetStatusOverride(Some(Arc::from(
+        "Working · click…",
+    ))))
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Ready);
+
+    let target_box = Rect {
+        x: -164,
+        y: 184,
+        width: 48,
+        height: 32,
+    };
+    hud.request(Command::EmitLiveCue(HudCueKind::Target(HudTarget {
+        point: (-140, 200),
+        bounds: Some(target_box),
+    })))
+    .unwrap();
+    // Subsequent bounds-less target at the same point preserves the highlight box.
+    hud.request(Command::EmitLiveCue(HudCueKind::Target(HudTarget {
+        point: (-140, 200),
+        bounds: None,
+    })))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Pointer {
+        at: (-220, 200),
+    }))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Pointer {
+        at: (-140, 200),
+    }))
+    .unwrap();
+    hud.request(Command::EmitLiveCue(HudCueKind::Click {
+        at: (-140, 200),
+    }))
+    .unwrap();
+
+    assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
+
+    hud.request(Command::EmitLiveCue(HudCueKind::ActionFinished))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(1200)).await;
+    hud.poll().unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}
+
+#[test]
+fn live_hud_draws_emerald_working_and_amber_paused_screen_edge_borders() {
+    let mut hud = live_hud();
+    // Ready state stays clean (no border).
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+
+    // Working state draws emerald border on the screen edges.
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("1/3 · Opening Tuile…")),
+        progress: Some((1, 3)),
+    })
+    .unwrap();
+    let working_canvas = hud.windows.canvas.clone().unwrap();
+    assert!(has_marks(&working_canvas));
+
+    // Paused state switches border to amber (distinct pixels from emerald).
+    hud.request(Command::SetLivePaused {
+        paused: true,
+        status: Some(Arc::from("1/3 · Paused · You have control")),
+        progress: Some((1, 3)),
+    })
+    .unwrap();
+    let paused_canvas = hud.windows.canvas.clone().unwrap();
+    assert!(has_marks(&paused_canvas));
+    assert_ne!(working_canvas.data(), paused_canvas.data());
+
+    // Settling back to Ready removes the screen-edge border cleanly.
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
+    assert!(!has_marks(hud.windows.canvas.as_ref().unwrap()));
+}
+
+#[test]
+fn live_hud_progress_ring_renders_distinct_orb_and_clears_when_done() {
+    let mut hud = live_hud();
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("2/4 · Opening Tuile…")),
+        progress: None,
+    })
+    .unwrap();
+    let without_ring = hud.pill.clone().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().progress, None);
+
+    hud.request(Command::SetLiveStatus {
+        active: true,
+        status: Some(Arc::from("2/4 · Opening Tuile…")),
+        progress: Some((2, 4)),
+    })
+    .unwrap();
+    let with_ring = hud.pill.clone().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().progress, Some((2, 4)));
+    assert_eq!(without_ring.width(), with_ring.width());
+    assert_ne!(
+        without_ring.data(),
+        with_ring.data(),
+        "progress ring must change orb pixels"
+    );
+
+    hud.request(Command::SetLivePaused {
+        paused: true,
+        status: Some(Arc::from("2/4 · Paused · You have control")),
+        progress: Some((2, 4)),
+    })
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Paused);
+    assert_eq!(hud.layout.as_ref().unwrap().progress, Some((2, 4)));
+
+    hud.request(Command::SetLiveStatus {
+        active: false,
+        status: Some(Arc::from("Ready")),
+        progress: None,
+    })
+    .unwrap();
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Ready);
+    assert_eq!(hud.layout.as_ref().unwrap().progress, None);
+    assert!(
+        hud.layout.as_ref().unwrap().stop.is_none(),
+        "quiet Ready pill should hide Stop button"
+    );
 }

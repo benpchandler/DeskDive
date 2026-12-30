@@ -45,8 +45,36 @@ pub enum McpError {
 }
 
 /// All desktop requests go through the owner. Stdout is reserved for JSON-RPC.
-pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
-    serve_standalone(host, BufReader::new(io::stdin()), io::stdout()).await
+/// claim_dir is the runtime directory whose runtime.lock is claimed for the
+/// duration of each desktop/overlay tool call (None disables per-call claiming,
+/// e.g. in DryRun mode).
+pub async fn serve_stdio(
+    host: &LocalHost,
+    claim_dir: Option<std::path::PathBuf>,
+) -> Result<(), McpError> {
+    serve_standalone(
+        host,
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        claim_dir,
+        false,
+    )
+    .await
+}
+
+pub async fn serve_stdio_with_hud_session(
+    host: &LocalHost,
+    claim_dir: Option<std::path::PathBuf>,
+    use_hud_session: bool,
+) -> Result<(), McpError> {
+    serve_standalone(
+        host,
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        claim_dir,
+        use_hud_session,
+    )
+    .await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
@@ -95,7 +123,7 @@ pub async fn serve_rw_standalone(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_standalone(&LocalHost::new(control), reader, writer).await
+    serve_standalone(&LocalHost::new(control), reader, writer, None, false).await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -162,9 +190,107 @@ async fn serve_standalone(
     host: &LocalHost,
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
+    claim_dir: Option<std::path::PathBuf>,
+    use_hud_session: bool,
 ) -> Result<(), McpError> {
     let stop = StopWatcher::new(host.control()).await?;
-    serve_loop(host, reader, writer, Some(stop)).await
+    let dispatcher = Dispatcher::new(host)
+        .with_call_claim(claim_dir)
+        .with_hud_session(use_hud_session);
+    let result = serve_client(&dispatcher, reader, writer, Some(stop)).await;
+    dispatcher.retire().await;
+    result
+}
+
+/// Total time a desktop/overlay tool call waits for another process to release runtime.lock.
+const CALL_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
+/// Delay between runtime.lock attempts while waiting.
+const CALL_CLAIM_RETRY: std::time::Duration = std::time::Duration::from_millis(75);
+
+/// Tools that observe, act on, or draw over the desktop and therefore need the
+/// process-level desktop claim while they run.
+fn tool_needs_desktop_claim(name: &str) -> bool {
+    matches!(
+        name,
+        "desktop_observe"
+            | "desktop_act"
+            | "overlay_annotate"
+            | "overlay_agent_note"
+            | "overlay_teleprompter"
+    )
+}
+
+type SharedCallClaim = Arc<std::sync::Mutex<Option<control::DesktopClaim>>>;
+
+/// RAII guard for one tool call's share of the process desktop claim. The OS
+/// lock is released when the last overlapping call in this process finishes.
+struct CallClaim {
+    shared: SharedCallClaim,
+    refs: Arc<()>,
+    _guard: Arc<()>,
+}
+
+impl CallClaim {
+    async fn acquire(
+        shared: SharedCallClaim,
+        refs: Arc<()>,
+        serial: Arc<tokio::sync::Mutex<()>>,
+        dir: &std::path::Path,
+        wait: std::time::Duration,
+        retry: std::time::Duration,
+    ) -> Result<Self, control::ClaimError> {
+        let _serial = serial.lock().await;
+        {
+            let held = shared.lock().unwrap();
+            if held.is_some() {
+                // An overlapping call in this process already holds the OS lock.
+                let guard = refs.clone();
+                drop(held);
+                return Ok(Self {
+                    shared,
+                    refs,
+                    _guard: guard,
+                });
+            }
+        }
+        let claim = acquire_call_claim(dir, wait, retry).await?;
+        let mut held = shared.lock().unwrap();
+        *held = Some(claim);
+        let guard = refs.clone();
+        drop(held);
+        Ok(Self {
+            shared,
+            refs,
+            _guard: guard,
+        })
+    }
+}
+
+impl Drop for CallClaim {
+    fn drop(&mut self) {
+        let mut held = self.shared.lock().unwrap();
+        // refs is held by the Dispatcher plus two clones (refs, _guard) per live guard.
+        if Arc::strong_count(&self.refs) <= 3 {
+            *held = None;
+        }
+    }
+}
+
+/// Acquire runtime.lock, retrying briefly while another process holds it.
+async fn acquire_call_claim(
+    dir: &std::path::Path,
+    wait: std::time::Duration,
+    retry: std::time::Duration,
+) -> Result<control::DesktopClaim, control::ClaimError> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match control::DesktopClaim::try_acquire(dir) {
+            Err(control::ClaimError::Busy(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(retry).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 async fn serve_loop(
@@ -277,6 +403,30 @@ fn error(code: i32, message: impl Into<String>) -> Value {
 pub struct Dispatcher<'a> {
     host: &'a dyn Host,
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
+    /// Standalone MCP only: claim runtime.lock for each desktop/overlay tool call.
+    call_claim_dir: Option<std::path::PathBuf>,
+    /// Standalone non-headless MCP: hand HUD state to resident deskdive hud-session.
+    use_hud_session: bool,
+    /// Shared by this process's overlapping tool calls (e.g. a priority Release
+    /// arriving during a Hold) so they never contend on their own lock fd.
+    call_claim: Arc<std::sync::Mutex<Option<control::DesktopClaim>>>,
+    call_claim_refs: Arc<()>,
+    /// Serializes first-time OS lock acquisition between this process's calls.
+    call_claim_serial: Arc<tokio::sync::Mutex<()>>,
+    /// MCP client identity from `initialize.params.clientInfo` (e.g. "Antigravity", "Codex").
+    client_name: Mutex<Option<String>>,
+    /// Active LLM model name reported via `hud_progress(model=...)`, `clientInfo.model`, or `DESKDIVE_MODEL`.
+    reported_model: Mutex<Option<String>>,
+    /// Unique per-connection owner UUID for multi-agent bubble isolation & reply routing.
+    owner_id: String,
+    /// Owning macOS GUI app (pid, name) walked from parent PID for zero-config idle-bubble focus.
+    parent_app: Option<(u32, String)>,
+    /// Optional generic reply hook (`DESKDIVE_REPLY_HOOK`: HTTP(S) URL or shell command).
+    reply_hook: Option<String>,
+    /// Optional isolated hud-session Unix socket override (for parallel multi-client tests).
+    hud_socket_override: Option<std::path::PathBuf>,
+    /// Tracks whether this connection has pushed at least one bubble (avoids reply polling overhead otherwise).
+    has_pushed_bubble: std::sync::atomic::AtomicBool,
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -292,10 +442,152 @@ struct ClientSession<'a> {
 
 impl<'a> Dispatcher<'a> {
     pub fn new(host: &'a dyn Host) -> Self {
+        let env_model = std::env::var("DESKDIVE_MODEL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let reply_hook = std::env::var(crate::hud_session::REPLY_HOOK_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             host,
             session: Mutex::default(),
+            call_claim_dir: None,
+            use_hud_session: false,
+            call_claim: Arc::default(),
+            call_claim_refs: Arc::new(()),
+            call_claim_serial: Arc::default(),
+            client_name: Mutex::new(None),
+            reported_model: Mutex::new(env_model),
+            owner_id: uuid::Uuid::new_v4().to_string(),
+            parent_app: crate::overlay::resolve_parent_gui_app(),
+            reply_hook,
+            hud_socket_override: None,
+            has_pushed_bubble: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Connect this dispatcher directly to a specific `hud-session` Unix socket
+    /// (enables isolated multi-client integration tests without touching global env vars).
+    pub fn with_hud_socket(mut self, path: std::path::PathBuf) -> Self {
+        self.hud_socket_override = Some(path);
+        self.use_hud_session = true;
+        self
+    }
+
+    /// Unique per-connection owner ID assigned to this MCP client.
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    fn hud_socket_path(&self, ensure: bool) -> Option<std::path::PathBuf> {
+        if let Some(ref custom) = self.hud_socket_override {
+            return Some(custom.clone());
+        }
+        if !self.use_hud_session {
+            return None;
+        }
+        if ensure {
+            let _ = crate::hud_session::ensure_running();
+        }
+        if crate::hud_session::is_socket_available() {
+            crate::hud_session::default_socket_path().ok()
+        } else {
+            None
+        }
+    }
+
+    fn active_model_label(&self) -> Option<String> {
+        let model = self.reported_model.lock().unwrap().clone();
+        let client = self.client_name.lock().unwrap().clone();
+        crate::hud_session::format_active_model(model.as_deref(), client.as_deref())
+    }
+
+    fn publish_active_model(&self, ensure_hud: bool) -> Option<String> {
+        let label = self.active_model_label();
+        if let Some(ref model_label) = label {
+            let sent = if let Some(sock) = self.hud_socket_path(ensure_hud) {
+                #[cfg(unix)]
+                {
+                    crate::hud_session::set_model_at(&sock, Some(model_label.clone())).is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock;
+                    false
+                }
+            } else {
+                false
+            };
+            if !sent && ensure_hud {
+                crate::overlay::set_live_hud_model(Some(model_label.clone()));
+            }
+        }
+        label
+    }
+
+    fn take_pending_user_replies(
+        &self,
+        bubble_id: Option<String>,
+    ) -> Vec<crate::overlay::bubbles::BubbleReply> {
+        if let Some(sock) = self.hud_socket_path(false) {
+            #[cfg(unix)]
+            {
+                return crate::hud_session::take_bubble_replies_at(
+                    &sock,
+                    self.owner_id.clone(),
+                    bubble_id,
+                )
+                .unwrap_or_default();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+            }
+        }
+        MCP_BUBBLES
+            .lock()
+            .unwrap()
+            .take_replies(&self.owner_id, bubble_id.as_deref())
+    }
+
+    fn mark_owner_idle(&self) {
+        if !self
+            .has_pushed_bubble
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(sock) = self.hud_socket_path(false) {
+            #[cfg(unix)]
+            {
+                let _ = crate::hud_session::set_owner_status_at(
+                    &sock,
+                    self.owner_id.clone(),
+                    crate::overlay::bubbles::BubbleAgentStatus::Idle,
+                );
+                return;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+            }
+        }
+        MCP_BUBBLES.lock().unwrap().set_owner_status(
+            &self.owner_id,
+            crate::overlay::bubbles::BubbleAgentStatus::Idle,
+        );
+    }
+
+    fn with_call_claim(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.call_claim_dir = dir;
+        self
+    }
+
+    fn with_hud_session(mut self, enabled: bool) -> Self {
+        self.use_hud_session = enabled;
+        self
     }
 
     async fn read(
@@ -397,9 +689,17 @@ impl ClientSession<'_> {
     }
 }
 
+impl Drop for Dispatcher<'_> {
+    fn drop(&mut self) {
+        self.mark_owner_idle();
+    }
+}
+
 impl Dispatcher<'_> {
     pub async fn retire(self) {
-        if let Some(session) = self.session.into_inner().unwrap()
+        self.mark_owner_idle();
+        let session = self.session.lock().unwrap().take();
+        if let Some(session) = session
             && let Some(Some(caps)) = session.registration.get()
             && let Some(host) = self.host.external()
         {
@@ -446,6 +746,30 @@ impl Dispatcher<'_> {
         }
         match method {
             "initialize" => {
+                if let Some(info) = params.get("clientInfo").and_then(Value::as_object) {
+                    let client = info
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .or_else(|| info.get("name").and_then(Value::as_str))
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    if let Some(client) = client {
+                        *self.client_name.lock().unwrap() = Some(client);
+                    }
+                    if let Some(model) = info
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        *self.reported_model.lock().unwrap() = Some(model);
+                    }
+                    if self.use_hud_session {
+                        // Update an already-running hud-session without spawning a new one
+                        // on passive MCP initialize handshakes (prevents ghost auto-restarts after Quit).
+                        let _ = self.publish_active_model(false);
+                    }
+                }
                 let version = params["protocolVersion"]
                     .as_str()
                     .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
@@ -532,11 +856,36 @@ fn tools() -> Value {
             "label":label
         }
     });
+    let wait_until = json!({
+        "oneOf": [
+            {"type":"string","enum":["focus_changed","editable"]},
+            {"type":"object","required":["app"],"properties":{"app":text},"additionalProperties":false}
+        ]
+    });
+    let block_step = json!({
+        "type":"object",
+        "minProperties":1,
+        "maxProperties":1,
+        "additionalProperties":false,
+        "properties":{
+            "move":{"type":"object","required":["target"],"properties":{"target":target}},
+            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"],"default":"left"},"count":{"type":"integer","minimum":1,"maximum":255,"default":1}}},
+            "type_text":{"type":"object","required":["text"],"properties":{"text":text}},
+            "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
+            "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
+            "wait":{"type":"object","required":["ms"],"properties":{"ms":number}},
+            "wait_until":{"type":"object","required":["ms","until"],"properties":{"ms":number,"until":wait_until},"additionalProperties":false,"description":"Poll every 25ms up to ms ceiling and exit the instant until ('focus_changed', 'editable', or {app: 'Name'}) is satisfied."}
+        }
+    });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{"ready":action,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
-            "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
+        "properties":{
+            "ready":action,
+            "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Front-load up to 16 optimistic steps in one call with wait_until checkpoints (e.g. Spotlight -> wait_until(app) -> Cmd+T -> wait_until(editable) -> type_text URL -> Return). Pair with post_action='client_managed' and return_observation=false when following up with desktop_read_page, or return_observation=true for a settled post-block frame."},
+            "semantic_action":{"type":"object","required":["intent","target","expected_effect"],
+                "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
+        }});
     json!([
-        {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
+        {"name":"desktop_observe","description":"Capture a HUD-free JPEG or compact accessibility (AX) tree. For reading web pages, docs, or Electron views in Safari/Chrome/Tuile without scrolling, prefer desktop_read_page (~50-200ms). For ~80ms control lookups without images, pass include_image=false. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "include_image":{"type":"boolean","default":true},
@@ -545,15 +894,61 @@ fn tools() -> Value {
                 "roi":rect,
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
             }}},
-        {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
+        {"name":"desktop_read_page","description":"Fast structured/DOM page reader (~50-200ms) for Safari, Google Chrome, and Electron/native windows. Extracts live URL, title, headings, full document text (including below the fold without scrolling), clickable links (with URLs & pixel bounds), and interactive controls in one call. Never reads editable or secure password field values. Always prefer this over vision-scrolling when reading web pages or docs.","inputSchema":{
+            "type":"object","additionalProperties":false,"properties":{
+                "max_chars":{"type":"integer","minimum":200,"maximum":40000,"default":12000,"description":"Maximum characters of readable document text to return."},
+                "include_bounds":{"type":"boolean","default":true,"description":"Include screen pixel bounds on extracted links and interactive controls."}
+            }}},
+        {"name":"desktop_act","description":"Submit one action or front-loaded update.block (up to 16 steps). Non-spatial keyboard/Spotlight/wait_until blocks can run directly on Turn 1 without a prior desktop_observe or envelope. Prefer front-loading Spotlight (Cmd+Space) + wait_until checkpoints + standard macOS shortcuts (Cmd+T, Cmd+N, Cmd+L, Cmd+W, Cmd+A, Tab, Return) in one update.block with post_action='client_managed' and following web/doc navigation with desktop_read_page instead of vision-scrolling. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{
                 "envelope":envelope,"action":action,"update":update,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
-                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
-                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh JPEG after applying a point move, click or scroll. A missing image does not undo the action."}
+                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks, scrolls, keys, text, waits and blocks, client_managed skips optional verification. Local review and progress checks still apply."},
+                "return_observation":{"type":"boolean","default":false,"description":"Return a compact settled JPEG after applying a point move, click, scroll, key, text, wait or block. A missing image does not undo the action."}
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
+        {"name":"overlay_agent_note","description":"Post, update, or dismiss a synchronized agent on-screen note (excluded from screenshots).","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["post","update","dismiss"]},
+                "step_label":{"type":"string"},
+                "body":{"type":"string"},
+                "anchor":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}
+            },"required":["action"],"additionalProperties":false}},
+        {"name":"overlay_teleprompter","description":"Control the floating capture-excluded macOS Teleprompter panel (load text/file, play/pause, speed, font size, hide/show).","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["load_text","load_file","play","pause","toggle_play","set_speed","set_font_size","show","hide"]},
+                "title":{"type":"string"},
+                "content":{"type":"string"},
+                "path":{"type":"string"},
+                "speed":{"type":"number","minimum":0.5,"maximum":2.5},
+                "font_size_pt":{"type":"number","minimum":12.0,"maximum":28.0}
+            },"required":["action"],"additionalProperties":false}},
+        {"name":"overlay_window_attention","description":"Highlight a specific app window with an amber 'Needs you in this app' outline and badge (click-through and capture-excluded). Supply app name (auto-resolves live window bounds on macOS) and/or explicit bounds, or action='clear' to remove it.","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["show","clear"],"default":"show"},
+                "app":{"type":"string","description":"Application name whose frontmost window should be outlined (e.g. 'Mail', 'Safari', 'Tuile')."},
+                "label":{"type":"string","description":"Short badge label perched on the top edge (defaults to 'Needs you in <app>')."},
+                "bounds":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}
+            },"additionalProperties":false}},
+        {"name":"overlay_bubble","description":"Pop up one or more dismissible, replyable on-screen message bubbles front-and-center (capture-excluded, non-activating until the user clicks Reply, screenshotable). Every bubble is replyable and tagged with this agent's model/client badge and isolated owner_id so concurrent agents never clobber or read each other's replies. Pass wait_reply=true on push (or action='wait_reply') to block until the user submits a reply, or call action='take_replies' / rely on automatic user_replies attached to your next DeskDive tool response.","inputSchema":{
+            "type":"object","properties":{
+                "action":{"type":"string","enum":["push","wait_reply","take_replies","dismiss","clear","list"],"default":"push"},
+                "id":{"type":"string","description":"Optional bubble ID (updates your own bubble on push, auto-disambiguates if owned by another agent, or targets one bubble on wait_reply/take_replies/dismiss)."},
+                "title":{"type":"string","description":"Optional short header (e.g. 'Mail' or 'Tuile')."},
+                "body":{"type":"string","description":"Message text to display in the bubble (required for action='push')."},
+                "tone":{"type":"string","enum":["info","attention","urgent"],"default":"info"},
+                "wait_reply":{"type":"boolean","default":false,"description":"When true on action='push', keep this tool call open until the user submits a reply to the bubble or timeout_secs expires."},
+                "timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120,"description":"Maximum seconds to wait for a user reply when wait_reply=true or action='wait_reply'."}
+            },"additionalProperties":false}},
+        {"name":"hud_progress","description":"Update the Control HUD pill with a live step description and optional n/x progress ring (e.g. before thinking, reading screenshots, or starting the next step). Pass your LLM model name in `model` on the first call of a task so the Quick Panel displays the active model. Pass done=true to clear progress and return the pill to Ready.","inputSchema":{
+            "type":"object","properties":{
+                "step":{"type":"string","description":"Short plain-English description of what you are doing right now (e.g. 'Opening Tuile in Spotlight')."},
+                "current":{"type":"integer","minimum":0,"maximum":999,"description":"Current step number n in an n/x task sequence."},
+                "total":{"type":"integer","minimum":1,"maximum":999,"description":"Total steps x in an n/x task sequence."},
+                "model":{"type":"string","description":"Active LLM model name driving DeskDive (e.g. 'Gemini Neon High', 'Claude Opus 4.6', 'GPT-5.4'). Displayed in the DeskDive Quick Panel."},
+                "done":{"type":"boolean","default":false,"description":"Clear the active step and progress ring and return the pill to Ready."}
+            },"additionalProperties":false}},
         {"name":"session_status","description":"Read session state, look up a result, or take a HUD command addressed to this client.","inputSchema":{
             "type":"object","properties":{
                 "get_result":id,
@@ -563,6 +958,589 @@ fn tools() -> Value {
         {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ])
+}
+
+static MCP_AGENT_NOTES: std::sync::LazyLock<Mutex<crate::overlay::surfaces::AgentNoteStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::surfaces::AgentNoteStore::new()));
+static MCP_TELEPROMPTER: std::sync::LazyLock<Mutex<crate::overlay::surfaces::TeleprompterState>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::surfaces::TeleprompterState::new()));
+static MCP_BUBBLES: std::sync::LazyLock<Mutex<crate::overlay::bubbles::MessageBubbleStore>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::overlay::bubbles::MessageBubbleStore::new()));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpReadPageArgs {
+    max_chars: Option<usize>,
+    include_bounds: Option<bool>,
+}
+
+async fn handle_mcp_read_page(args: Value) -> Result<Value, Value> {
+    let req: McpReadPageArgs = params(args)?;
+    let defaults = crate::desktop::semantic::page::PageReadOptions::default();
+    let opts = crate::desktop::semantic::page::PageReadOptions {
+        max_chars: req.max_chars.unwrap_or(defaults.max_chars),
+        include_bounds: req.include_bounds.unwrap_or(defaults.include_bounds),
+        timeout_ms: defaults.timeout_ms,
+    };
+    let page = crate::desktop::semantic::page::read_active_page(opts)
+        .await
+        .map_err(|err| error(-32000, err.to_string()))?;
+    Ok(tool_result(json!(page), false))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpHudProgressArgs {
+    step: Option<String>,
+    current: Option<u16>,
+    total: Option<u16>,
+    model: Option<String>,
+    #[serde(default)]
+    done: bool,
+}
+
+fn handle_mcp_hud_progress(dispatcher: &Dispatcher<'_>, args: Value) -> Result<Value, Value> {
+    let req: McpHudProgressArgs = params(args)?;
+    let progress = match (req.current, req.total) {
+        (Some(current), Some(total)) if total > 0 => Some(crate::hud_session::TaskProgress {
+            current: current.min(total),
+            total,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(error(
+                -32602,
+                "Pass both current and total (with total >= 1), or omit both",
+            ));
+        }
+    };
+    if let Some(model) = req
+        .model
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        *dispatcher.reported_model.lock().unwrap() = Some(model);
+    }
+    let active_model = dispatcher.publish_active_model(!req.done);
+    let step = req
+        .step
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let updated_resident = if let Some(sock) = dispatcher.hud_socket_path(!req.done) {
+        #[cfg(unix)]
+        {
+            crate::hud_session::set_progress_at(&sock, step.clone(), progress, req.done).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock;
+            false
+        }
+    } else {
+        false
+    };
+    if !updated_resident {
+        if req.done {
+            crate::overlay::set_live_hud_activity(false, Some("Ready".into()), None);
+        } else {
+            let text = match (progress, step.as_deref()) {
+                (Some(p), Some(s)) => {
+                    format!("{}/{} · {}…", p.current, p.total, s.trim_end_matches(['…', '.']))
+                }
+                (Some(p), None) => format!("{}/{} · Working…", p.current, p.total),
+                (None, Some(s)) => format!("{}…", s.trim_end_matches(['…', '.'])),
+                (None, None) => "Working…".into(),
+            };
+            crate::overlay::set_live_hud_activity(
+                true,
+                Some(text),
+                progress.map(crate::hud_session::TaskProgress::as_tuple),
+            );
+        }
+    }
+    Ok(tool_result(
+        json!({
+            "updated": true,
+            "resident_hud": updated_resident,
+            "step": step,
+            "progress": progress,
+            "active_model": active_model,
+            "done": req.done,
+        }),
+        false,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpAgentNoteArgs {
+    action: String,
+    step_label: Option<String>,
+    body: Option<String>,
+    anchor: Option<Rect>,
+}
+
+fn handle_mcp_agent_note(args: Value) -> Result<Value, Value> {
+    let req: McpAgentNoteArgs = params(args)?;
+    let mut store = MCP_AGENT_NOTES.lock().unwrap();
+    let note = match req.action.as_str() {
+        "post" => store.post(req.step_label, req.body.unwrap_or_default(), req.anchor),
+        "update" => store.update(req.step_label, req.body.unwrap_or_default(), req.anchor),
+        "dismiss" => {
+            store.dismiss();
+            None
+        }
+        _ => return Err(error(-32602, "Invalid overlay_agent_note action")),
+    };
+    if !crate::hud_session::notify_agent_note_default(note.clone()) {
+        crate::overlay::publish_live_agent_note(note.clone());
+    }
+    Ok(tool_result(json!({ "active_note": note }), false))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpTeleprompterArgs {
+    action: String,
+    title: Option<String>,
+    content: Option<String>,
+    path: Option<String>,
+    speed: Option<f32>,
+    font_size_pt: Option<f32>,
+}
+
+fn handle_mcp_teleprompter(args: Value) -> Result<Value, Value> {
+    let req: McpTeleprompterArgs = params(args)?;
+    let mut tp = MCP_TELEPROMPTER.lock().unwrap();
+    match req.action.as_str() {
+        "load_text" => {
+            tp.load_text(
+                req.title.unwrap_or_else(|| "notes.md".into()),
+                req.content.as_deref().unwrap_or_default(),
+            );
+        }
+        "load_file" => {
+            let path = req
+                .path
+                .as_deref()
+                .ok_or_else(|| error(-32602, "Missing path"))?;
+            tp.load_file(std::path::Path::new(path))
+                .map_err(|e| error(-32000, format!("Failed to load file: {e}")))?;
+        }
+        "play" => {
+            tp.playing = !tp.lines.is_empty();
+        }
+        "pause" => {
+            tp.playing = false;
+        }
+        "toggle_play" => {
+            tp.toggle_play();
+        }
+        "set_speed" => {
+            if let Some(s) = req.speed {
+                tp.set_speed(s);
+            }
+        }
+        "set_font_size" => {
+            if let Some(pt) = req.font_size_pt {
+                tp.set_font_size(pt);
+            }
+        }
+        "show" => tp.show(),
+        "hide" => tp.hide(),
+        _ => return Err(error(-32602, "Invalid overlay_teleprompter action")),
+    }
+    crate::overlay::sync_teleprompter_panel(&tp);
+    Ok(tool_result(json!({ "teleprompter": &*tp }), false))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpWindowAttentionArgs {
+    #[serde(default = "default_show_action")]
+    action: String,
+    app: Option<String>,
+    label: Option<String>,
+    bounds: Option<Rect>,
+}
+
+fn default_show_action() -> String {
+    "show".into()
+}
+
+fn handle_mcp_window_attention(args: Value, use_hud_session: bool) -> Result<Value, Value> {
+    let req: McpWindowAttentionArgs = params(args)?;
+    let attention = match req.action.as_str() {
+        "clear" => None,
+        "show" => {
+            let (resolved_app, bounds) = match (req.bounds, req.app.as_deref()) {
+                (Some(b), app) => (app.map(str::to_owned), b),
+                (None, Some(app_query)) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::desktop::macos::find_window_bounds_by_app(app_query)
+                            .map(|(app, b)| (Some(app), b))
+                            .ok_or_else(|| {
+                                error(
+                                    -32000,
+                                    format!("No visible window found for app '{app_query}'"),
+                                )
+                            })?
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = app_query;
+                        return Err(error(
+                            -32602,
+                            "Explicit bounds are required for overlay_window_attention on this OS",
+                        ));
+                    }
+                }
+                (None, None) => {
+                    return Err(error(
+                        -32602,
+                        "Provide app or bounds when action is 'show'",
+                    ));
+                }
+            };
+            Some(crate::overlay::surfaces::WindowAttention {
+                bounds,
+                app: resolved_app,
+                label: req.label,
+            })
+        }
+        _ => return Err(error(-32602, "Invalid overlay_window_attention action")),
+    };
+    if use_hud_session {
+        let _ = crate::hud_session::ensure_running();
+    }
+    let delivered = if use_hud_session {
+        crate::hud_session::notify_window_attention_default(attention.clone())
+    } else {
+        false
+    };
+    if !delivered {
+        crate::overlay::publish_live_window_attention(attention.clone());
+    }
+    Ok(tool_result(
+        json!({
+            "active_attention": attention,
+            "hud_session": delivered,
+        }),
+        false,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpBubbleArgs {
+    #[serde(default = "default_push_action")]
+    action: String,
+    id: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    tone: crate::overlay::bubbles::BubbleTone,
+    #[serde(default)]
+    wait_reply: bool,
+    timeout_secs: Option<u64>,
+}
+
+fn default_push_action() -> String {
+    "push".into()
+}
+
+async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<Value, Value> {
+    let req: McpBubbleArgs = params(args)?;
+    let sock = dispatcher.hud_socket_path(true);
+    let owner_id = dispatcher.owner_id.clone();
+    let timeout = std::time::Duration::from_secs(req.timeout_secs.unwrap_or(120).clamp(1, 600));
+
+    match req.action.as_str() {
+        "push" => {
+            let body = req.body.unwrap_or_default();
+            if body.trim().is_empty() {
+                return Err(error(-32602, "Missing body for overlay_bubble push"));
+            }
+            dispatcher
+                .has_pushed_bubble
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let spec = crate::overlay::bubbles::BubblePushSpec {
+                id: req.id.clone(),
+                title: req.title.clone(),
+                body,
+                tone: req.tone,
+                owner_id: Some(owner_id.clone()),
+                agent_label: dispatcher.active_model_label(),
+                status: if req.wait_reply {
+                    crate::overlay::bubbles::BubbleAgentStatus::Waiting
+                } else {
+                    crate::overlay::bubbles::BubbleAgentStatus::Active
+                },
+                parent_app_pid: dispatcher.parent_app.as_ref().map(|(pid, _)| *pid),
+                parent_app_name: dispatcher.parent_app.as_ref().map(|(_, name)| name.clone()),
+                reply_hook: dispatcher.reply_hook.clone(),
+            };
+            let (pushed_id, bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::push_bubble_spec_at(sock_path, spec.clone()) {
+                        Ok((pushed_id, list)) => (pushed_id, list, true),
+                        Err(_) => {
+                            let mut store = MCP_BUBBLES.lock().unwrap();
+                            let pushed = store.push_owned(spec);
+                            let list = store.list();
+                            if dispatcher.use_hud_session {
+                                crate::overlay::sync_live_bubbles(&list);
+                            }
+                            (pushed.map(|b| b.id), list, false)
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    let mut store = MCP_BUBBLES.lock().unwrap();
+                    let pushed = store.push_owned(spec);
+                    (pushed.map(|b| b.id), store.list(), false)
+                }
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                let pushed = store.push_owned(spec);
+                let list = store.list();
+                if dispatcher.use_hud_session {
+                    crate::overlay::sync_live_bubbles(&list);
+                }
+                (pushed.map(|b| b.id), list, false)
+            };
+
+            let mut payload = json!({
+                "owner_id": owner_id,
+                "bubble_id": pushed_id,
+                "bubbles": bubbles,
+                "count": bubbles.len(),
+                "hud_session": hud_session,
+            });
+
+            if req.wait_reply
+                && let Some(ref bid) = pushed_id
+            {
+                if hud_session && let Some(ref sock_path) = sock {
+                    #[cfg(unix)]
+                    {
+                        match crate::hud_session::wait_bubble_reply_at(
+                            sock_path,
+                            owner_id.clone(),
+                            bid.clone(),
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok((reply, timed_out)) => {
+                                payload["reply"] = json!(reply);
+                                payload["timed_out"] = json!(timed_out);
+                            }
+                            Err(err) => {
+                                return Err(error(-32000, err.to_string()));
+                            }
+                        }
+                    }
+                } else {
+                    let reply = MCP_BUBBLES
+                        .lock()
+                        .unwrap()
+                        .take_replies(&owner_id, Some(bid))
+                        .into_iter()
+                        .next();
+                    payload["timed_out"] = json!(reply.is_none());
+                    payload["reply"] = json!(reply);
+                }
+            }
+            Ok(tool_result(payload, false))
+        }
+        "wait_reply" => {
+            let bid = req
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(-32602, "Missing id for overlay_bubble wait_reply"))?
+                .to_owned();
+            if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::wait_bubble_reply_at(
+                        sock_path,
+                        owner_id.clone(),
+                        bid.clone(),
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok((reply, timed_out)) => Ok(tool_result(
+                            json!({
+                                "owner_id": owner_id,
+                                "bubble_id": bid,
+                                "reply": reply,
+                                "timed_out": timed_out,
+                                "hud_session": true,
+                            }),
+                            false,
+                        )),
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            Err(error(-32602, err.to_string()))
+                        }
+                        Err(err) => Err(error(-32000, err.to_string())),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    Err(error(-32000, "hud-session unavailable on this OS"))
+                }
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store
+                    .verify_owner(&bid, &owner_id)
+                    .map_err(|m| error(-32602, m))?;
+                let reply = store
+                    .take_replies(&owner_id, Some(&bid))
+                    .into_iter()
+                    .next();
+                Ok(tool_result(
+                    json!({
+                        "owner_id": owner_id,
+                        "bubble_id": bid,
+                        "timed_out": reply.is_none(),
+                        "reply": reply,
+                        "hud_session": false,
+                    }),
+                    false,
+                ))
+            }
+        }
+        "take_replies" => {
+            let replies = dispatcher.take_pending_user_replies(req.id);
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "replies": replies,
+                    "count": replies.len(),
+                    "hud_session": sock.is_some(),
+                }),
+                false,
+            ))
+        }
+        "dismiss" | "clear" => {
+            let target_id = if req.action == "clear" { None } else { req.id };
+            let (bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::dismiss_bubble_owned_at(
+                        sock_path,
+                        target_id.clone(),
+                        Some(owner_id.clone()),
+                    ) {
+                        Ok(list) => (list, true),
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            return Err(error(-32602, err.to_string()));
+                        }
+                        Err(_) => {
+                            let mut store = MCP_BUBBLES.lock().unwrap();
+                            store
+                                .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                                .map_err(|m| error(-32602, m))?;
+                            (store.list(), false)
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    let mut store = MCP_BUBBLES.lock().unwrap();
+                    store
+                        .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                        .map_err(|m| error(-32602, m))?;
+                    (store.list(), false)
+                }
+            } else {
+                let mut store = MCP_BUBBLES.lock().unwrap();
+                store
+                    .dismiss_owned(target_id.as_deref(), Some(&owner_id))
+                    .map_err(|m| error(-32602, m))?;
+                let list = store.list();
+                if dispatcher.use_hud_session {
+                    crate::overlay::sync_live_bubbles(&list);
+                }
+                (list, false)
+            };
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "bubbles": bubbles,
+                    "count": bubbles.len(),
+                    "hud_session": hud_session,
+                }),
+                false,
+            ))
+        }
+        "list" => {
+            let (bubbles, hud_session) = if let Some(ref sock_path) = sock {
+                #[cfg(unix)]
+                {
+                    match crate::hud_session::list_bubbles_at(sock_path) {
+                        Ok(list) => (list, true),
+                        Err(_) => (MCP_BUBBLES.lock().unwrap().list(), false),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    (MCP_BUBBLES.lock().unwrap().list(), false)
+                }
+            } else {
+                (MCP_BUBBLES.lock().unwrap().list(), false)
+            };
+            Ok(tool_result(
+                json!({
+                    "owner_id": owner_id,
+                    "bubbles": bubbles,
+                    "count": bubbles.len(),
+                    "hud_session": hud_session,
+                }),
+                false,
+            ))
+        }
+        _ => Err(error(-32602, "Invalid overlay_bubble action")),
+    }
+}
+
+fn attach_pending_user_replies(
+    result: &mut Value,
+    replies: Vec<crate::overlay::bubbles::BubbleReply>,
+) {
+    if replies.is_empty() {
+        return;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        if let Some(structured) = obj
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            structured.insert("user_replies".into(), json!(replies));
+        }
+        if let Some(content) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            let summary = replies
+                .iter()
+                .map(|r| format!("[bubble {}]: {}", r.bubble_id, r.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            content.push(json!({
+                "type": "text",
+                "text": format!("User replied via DeskDive bubble:\n{summary}")
+            }));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -729,6 +1707,40 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl Dispatcher<'_> {
+    /// If the user just took over the mouse/keyboard (yielding automation in standalone MCP),
+    /// hold the tool call open until the user stops interacting and `Owner` auto-resumes to Ready.
+    async fn wait_for_user_idle_resume(&self) {
+        if !self.use_hud_session {
+            return;
+        }
+        let Ok(status) = self.host.status().await else {
+            return;
+        };
+        if status.state != SessionState::Paused
+            || status.pause_cause != Some(control::PauseCause::PhysicalTakeover)
+        {
+            return;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let Ok(st) = self.host.status().await else {
+                break;
+            };
+            if st.state != SessionState::Paused
+                || st.pause_cause != Some(control::PauseCause::PhysicalTakeover)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
     async fn call(&self, request: Value) -> Result<Value, Value> {
         let name = request["name"]
             .as_str()
@@ -740,7 +1752,64 @@ impl Dispatcher<'_> {
         if !args.is_object() {
             return Err(error(-32602, "Expected an arguments object"));
         }
-        match name {
+        if matches!(name, "desktop_observe" | "desktop_act") {
+            self.wait_for_user_idle_resume().await;
+        }
+        let _claim = match &self.call_claim_dir {
+            Some(dir) if tool_needs_desktop_claim(name) => {
+                match CallClaim::acquire(
+                    self.call_claim.clone(),
+                    self.call_claim_refs.clone(),
+                    self.call_claim_serial.clone(),
+                    dir,
+                    CALL_CLAIM_WAIT,
+                    CALL_CLAIM_RETRY,
+                )
+                .await
+                {
+                    Ok(claim) => Some(claim),
+                    Err(control::ClaimError::Busy(path)) => {
+                        return Err(json!({
+                            "code": -32002,
+                            "message": "Desktop busy: another DeskDive process is using the desktop. Retry this tool call shortly.",
+                            "data": {"state": "busy", "lock": path}
+                        }));
+                    }
+                    Err(err) => return Err(error(-32000, err.to_string())),
+                }
+            }
+            _ => None,
+        };
+        struct HudActivityGuard {
+            action: String,
+        }
+        impl Drop for HudActivityGuard {
+            fn drop(&mut self) {
+                let _ =
+                    crate::hud_session::notify_activity_default(false, Some(self.action.clone()));
+            }
+        }
+        let mut _hud_guard: Option<HudActivityGuard> = None;
+        if _claim.is_some() || (self.call_claim_dir.is_none() && tool_needs_desktop_claim(name)) {
+            let action = crate::overlay::hud_control::mcp_short_action_label(name, &args);
+            let resident_ready = self.use_hud_session
+                && crate::hud_session::ensure_running().is_some()
+                && crate::hud_session::notify_activity_default(true, Some(action.clone()))
+                    .is_some();
+            let _ = self.publish_active_model(true);
+            if resident_ready {
+                _hud_guard = Some(HudActivityGuard { action });
+            } else {
+                // Fallback: show local Control HUD once a real desktop/overlay call arrives (no-op when headless).
+                crate::overlay::ensure_live_hud_visible();
+            }
+        }
+        let skip_reply_piggyback = name == "overlay_bubble"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("take_replies" | "wait_reply")
+            );
+        let mut result = match name {
             "session_status" if args.get("get_result").is_some() => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -788,6 +1857,9 @@ impl Dispatcher<'_> {
                 }
                 if name == "session_stop" {
                     self.host.stop().await.map_err(host_error)?;
+                    if self.use_hud_session {
+                        let _ = crate::hud_session::revoke_default();
+                    }
                 }
                 let (status, session) = self.read(name == "session_status").await?;
                 // A remote read never clears a physical pause.
@@ -804,13 +1876,33 @@ impl Dispatcher<'_> {
                         .then_some((caps.client_scope, caps.operations));
                     data["host_capabilities"] = json!(caps);
                 }
+                if name == "session_status"
+                    && let Some(pin_summary) = crate::control::pin::active_summary()
+                {
+                    data["pin"] = json!(pin_summary);
+                }
                 Ok(tool_result(data, false))
             }
             "desktop_observe" => self.observe(capture_params(args)?).await,
+            "desktop_read_page" => handle_mcp_read_page(args).await,
             "desktop_act" => self.act(params(args)?).await,
             "overlay_annotate" => self.annotate(params(args)?).await,
+            "overlay_agent_note" => handle_mcp_agent_note(args),
+            "overlay_teleprompter" => handle_mcp_teleprompter(args),
+            "overlay_window_attention" => handle_mcp_window_attention(args, self.use_hud_session),
+            "overlay_bubble" => handle_mcp_bubble(self, args).await,
+            "hud_progress" => handle_mcp_hud_progress(self, args),
             _ => Err(error(-32602, "Unknown tool")),
+        }?;
+        if !skip_reply_piggyback
+            && self
+                .has_pushed_bubble
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let replies = self.take_pending_user_replies(None);
+            attach_pending_user_replies(&mut result, replies);
         }
+        Ok(result)
     }
 }
 
@@ -978,6 +2070,18 @@ impl Dispatcher<'_> {
                 meta["envelope"] = json!(header);
                 if let Some(viewport) = &viewport {
                     meta["viewport"] = json!(viewport);
+                }
+                if let Some(pin_summary) = crate::control::pin::active_summary() {
+                    #[cfg(target_os = "macos")]
+                    let live_windows = crate::desktop::macos::screen::live_pinned_window_bounds();
+                    #[cfg(not(target_os = "macos"))]
+                    let live_windows: Vec<
+                        crate::control::pin::PinnedWindowBounds,
+                    > = Vec::new();
+                    meta["pin"] = json!({
+                        "summary": pin_summary,
+                        "live_windows": live_windows,
+                    });
                 }
                 session.views.lock().unwrap().last = Some(SentView {
                     bounds,
@@ -1261,7 +2365,10 @@ impl ClientSession<'_> {
         };
         match state {
             RequestState::Submitted(reply) => submission_result(*reply, inline, &self.views).await,
-            RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
+            RequestState::Refused(
+                code @ (control::RefusalCode::ConfirmationUnavailable
+                | control::RefusalCode::PinDenied),
+            ) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
                 data["request_id"] = json!(request_id);
                 data["state"] = json!(state);
@@ -1346,10 +2453,47 @@ async fn submission_result(
         }
         SubmissionOutcome::Block(outcome) => {
             let planned = matches!(outcome, control::BlockOutcome::Planned { .. });
+            let completed = matches!(outcome, control::BlockOutcome::Completed { .. });
             let aborted = matches!(outcome, control::BlockOutcome::Aborted { .. });
             let mut data = control::ResultMsg::Block(outcome).wire_payload();
             if planned {
                 data["executed"] = json!(false);
+            }
+            if return_observation && completed {
+                if let Some(observation) = reply.observation {
+                    let id = observation.observation_id;
+                    let bounds = observation.bounds;
+                    if let Ok((meta, image)) = encode_observation(observation).await {
+                        let mut views = views.lock().unwrap();
+                        let source =
+                            views
+                                .last
+                                .as_ref()
+                                .and_then(|view| view.source)
+                                .and_then(|old| {
+                                    Some(ObservationRef {
+                                        surface_id: old.surface_id,
+                                        observation_id: id.try_into().ok()?,
+                                    })
+                                });
+                        views.last = Some(SentView {
+                            bounds,
+                            id,
+                            source,
+                            token: None,
+                            cropped: false,
+                        });
+                        data["observation"] = meta;
+                        return Ok(image_result(data, image));
+                    }
+                }
+                data["observation_error"] = json!("Post-action observation unavailable");
+                data["retryable"] = json!(false);
+            } else {
+                // Block steps clear Owner::client_observation as they re-anchor between
+                // steps; clear the cached MCP view so subsequent implicit acts use the
+                // live status.observation_id instead of a pre-block observation ID.
+                views.lock().unwrap().last = None;
             }
             return Ok(tool_result(data, aborted));
         }
@@ -1702,5 +2846,99 @@ mod tests {
             matches!(args.update, Some(Update::SemanticAction { target, .. }) if target == "Notes")
         );
         assert!(params::<Act>(json!({"update":update, "confirm":true})).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_call_claim_retries_until_holder_releases_then_reports_busy() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "deskdive-mcp-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Free lock: acquired immediately, released when the call guard drops.
+        let claim = acquire_call_claim(&dir, Duration::ZERO, Duration::from_millis(1))
+            .await
+            .expect("free lock");
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(claim);
+
+        // Held by another owner for the whole wait: bounded retries then Busy.
+        let holder = control::DesktopClaim::try_acquire(&dir).expect("holder");
+        let busy = acquire_call_claim(&dir, Duration::ZERO, Duration::from_millis(1)).await;
+        assert!(matches!(busy, Err(control::ClaimError::Busy(_))));
+
+        // Held briefly: the waiter retries and succeeds once the holder drops.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        let waited = acquire_call_claim(&dir, Duration::from_secs(5), Duration::from_millis(20))
+            .await
+            .expect("acquires after holder releases");
+        release.join().unwrap();
+        drop(waited);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for tool in [
+            "desktop_observe",
+            "desktop_act",
+            "overlay_annotate",
+            "overlay_agent_note",
+            "overlay_teleprompter",
+        ] {
+            assert!(tool_needs_desktop_claim(tool));
+        }
+        for tool in ["session_status", "session_stop", "session_resume"] {
+            assert!(!tool_needs_desktop_claim(tool));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_overlapping_calls_share_claim_until_last_finishes() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "deskdive-mcp-shared-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared: SharedCallClaim = Arc::default();
+        let refs = Arc::new(());
+        let serial: Arc<tokio::sync::Mutex<()>> = Arc::default();
+        let zero = Duration::ZERO;
+        let ms = Duration::from_millis(1);
+        let hold = CallClaim::acquire(shared.clone(), refs.clone(), serial.clone(), &dir, zero, ms)
+            .await
+            .expect("hold acquires");
+        // A priority Release during the Hold joins the same claim instead of seeing Busy.
+        let release =
+            CallClaim::acquire(shared.clone(), refs.clone(), serial.clone(), &dir, zero, ms)
+                .await
+                .expect("overlapping call shares claim");
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(hold);
+        assert!(matches!(
+            control::DesktopClaim::try_acquire(&dir),
+            Err(control::ClaimError::Busy(_))
+        ));
+        drop(release);
+        let free = control::DesktopClaim::try_acquire(&dir).expect("released after last call");
+        drop(free);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -133,6 +133,8 @@ pub(super) struct Owner {
     last_escape: Option<InputEvent>,
     motion: intervention::MotionWindow,
     takeover_until: Option<Instant>,
+    auto_resume_at: Option<Instant>,
+    last_physical_input_at: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -144,6 +146,13 @@ pub(super) struct Owner {
     active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
+    pub(super) task_queue: crate::overlay::hud_control::TaskQueue,
+    pub(super) drawer_expanded: bool,
+    pub(super) action_readout: Option<Arc<str>>,
+    pub(super) last_completed_action: Option<Arc<str>>,
+    pub(super) pause_annotate: crate::overlay::surfaces::PauseAnnotateSession,
+    pub(super) agent_notes: crate::overlay::surfaces::AgentNoteStore,
+    pub(super) teleprompter: crate::overlay::surfaces::TeleprompterState,
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
@@ -326,6 +335,8 @@ impl Owner {
             last_escape: None,
             motion: Default::default(),
             takeover_until: None,
+            auto_resume_at: None,
+            last_physical_input_at: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -337,6 +348,13 @@ impl Owner {
             active_command: None,
             hud_command: None,
             hud_seq: Arc::default(),
+            task_queue: crate::overlay::hud_control::TaskQueue::new(),
+            drawer_expanded: false,
+            action_readout: None,
+            last_completed_action: None,
+            pause_annotate: crate::overlay::surfaces::PauseAnnotateSession::default(),
+            agent_notes: crate::overlay::surfaces::AgentNoteStore::new(),
+            teleprompter: crate::overlay::surfaces::TeleprompterState::new(),
             has_partial: false,
             review_observation: None,
             instant_turn: false,
@@ -435,8 +453,17 @@ impl Owner {
             let can_request = self.job.is_none() && self.browser_check.is_none();
             let has_work = self.has_work();
             let entry_watch = self.pending.as_mut().and_then(|p| p.entry_watch.as_mut());
+            let auto_resume = self.auto_resume_at;
             tokio::select! {
                 biased;
+                _ = async { tokio::time::sleep_until(auto_resume.unwrap()).await }, if auto_resume.is_some() => {
+                    self.auto_resume_at = None;
+                    if self.status.state == Paused
+                        && self.status.pause_cause == Some(PauseCause::PhysicalTakeover)
+                    {
+                        let _ = self.resume().await;
+                    }
+                }
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     if has_pending {
                         self.status.pause_cause = Some(PauseCause::Review(ReviewRejection::Expired));
@@ -955,6 +982,97 @@ impl Owner {
                     }
                 }
             }
+            OverlayEvent::TakeControlClicked => {
+                if let Some(pending) = self.pending.as_ref() {
+                    let review_id = pending.prompt.review_id;
+                    let _ = self.cancel_review(review_id).await;
+                }
+                if self.status.state != Terminated {
+                    let _ = self.pause_for(PauseCause::Operator).await;
+                }
+            }
+            OverlayEvent::PauseAndAnnotateClicked => {
+                if self.status.state != Terminated {
+                    let _ = self.pause_for(PauseCause::Operator).await;
+                }
+                self.pause_annotate.enter();
+                let _ = self.present().await;
+            }
+            OverlayEvent::AnnotationSubmitted(payload) => {
+                self.pause_annotate.cancel();
+                let message = payload.to_agent_message();
+                if let Err(error) = self.resume().await {
+                    self.report_error(error);
+                } else if self.remote.edit_destination
+                    == crate::host::CommandDestination::LocalBrain
+                {
+                    self.command(CommandOrigin::LocalText, message, None).await;
+                } else if let Err(error) = self
+                    .remote
+                    .registry
+                    .handoff(self.remote.edit_destination, message)
+                {
+                    self.report_error(error);
+                }
+            }
+            OverlayEvent::AnnotationCancelled => {
+                // Exit annotation capture mode while preserving Paused state.
+                self.pause_annotate.cancel();
+                let _ = self.present().await;
+            }
+            OverlayEvent::TeleprompterToggle => {
+                if self.teleprompter.visible {
+                    self.teleprompter.hide();
+                } else {
+                    self.teleprompter.show();
+                }
+                crate::overlay::sync_teleprompter_panel(&self.teleprompter);
+            }
+            OverlayEvent::TeleprompterLoadFile(path) => {
+                if let Err(err) = self.teleprompter.load_file(&path) {
+                    tracing::warn!(target: "deskdive::control", %err, "Failed to load teleprompter file");
+                } else {
+                    crate::overlay::sync_teleprompter_panel(&self.teleprompter);
+                }
+            }
+            OverlayEvent::TeleprompterLoadText { title, content } => {
+                self.teleprompter.load_text(title, &content);
+                crate::overlay::sync_teleprompter_panel(&self.teleprompter);
+            }
+            OverlayEvent::ToggleDrawerClicked => {
+                self.drawer_expanded = !self.drawer_expanded;
+                let _ = self.present().await;
+            }
+            OverlayEvent::VoiceToggleClicked => {
+                let outcome = if self.speech.is_some() {
+                    self.muted = !self.muted;
+                    self.refresh_local_panel();
+                    crate::overlay::surfaces::VoiceToggleOutcome::ActiveMuted(self.muted)
+                } else {
+                    crate::overlay::surfaces::VoiceToggleOutcome::ProviderUnavailable
+                };
+                tracing::info!(target: "deskdive::control", ?outcome, "Voice toggle handled");
+                let _ = self.present().await;
+            }
+            OverlayEvent::QueueTaskSubmitted(text) => {
+                if self.task_queue.enqueue(text).is_some() {
+                    if matches!(self.status.state, Ready | Listening)
+                        && self.remote.edit_destination
+                            == crate::host::CommandDestination::LocalBrain
+                        && let Some(next) = self.task_queue.pop_next()
+                    {
+                        self.command(CommandOrigin::LocalText, next.prompt, None)
+                            .await;
+                    } else {
+                        let _ = self.present().await;
+                    }
+                }
+            }
+            OverlayEvent::QueueTaskRemoved(id) => {
+                if self.task_queue.remove(id).is_some() {
+                    let _ = self.present().await;
+                }
+            }
         }
     }
 
@@ -1062,6 +1180,12 @@ impl Owner {
             notice: matches!(self.input_use, InputUse::Pointing(_))
                 .then_some(crate::i18n::MsgKey::PointingActive)
                 .or_else(|| self.supervision().messages().next()),
+            action_readout: self.action_readout.clone(),
+            last_completed_action: self.last_completed_action.clone(),
+            queued_tasks: self.task_queue.list(),
+            drawer_expanded: self.drawer_expanded,
+            pause_annotate: self.pause_annotate.clone(),
+            agent_note: self.agent_notes.active().cloned(),
             ..Default::default()
         }
     }
@@ -1466,7 +1590,9 @@ impl Owner {
             && expected.is_none()
             && matches!(
                 update,
-                Update::Ready(Action::Inspect { target: None } | Action::Wait(_))
+                Update::Ready(
+                    Action::Inspect { target: None } | Action::Wait(_) | Action::WaitUntil { .. }
+                )
             );
         if stale && !recovering {
             if !self.protected_input
@@ -1558,6 +1684,27 @@ impl Owner {
 
     async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
         reply.still = ControlValidation::still_request(&update);
+        if let Some(idle_window) = self.config.auto_resume_on_user_idle
+            && effect(&update).is_actuation()
+        {
+            let now = Instant::now();
+            self.takeover_until = Some(now + Duration::from_secs(15));
+            if self.status.state == Ready
+                && let Some(last) = self.last_physical_input_at
+                && now.saturating_duration_since(last) < idle_window
+            {
+                self.auto_resume_at = Some(last + idle_window);
+                let _ = self.pause_for(PauseCause::PhysicalTakeover).await;
+                if self.uses_resident_hud() {
+                    let _ = crate::hud_session::notify_paused_default(
+                        true,
+                        Some("Paused · You have control".into()),
+                    );
+                }
+                self.respond(reply, Err(ControlError::Blocked(Paused)));
+                return;
+            }
+        }
         let from_brain = !reply.local() && !self.instant_turn && self.dialogue.is_some();
         if self.remote.active() && !reply.external && effect(&update).requires_execution_authority()
         {
@@ -1707,6 +1854,11 @@ impl Owner {
             }
             match run.advance(result, self.status.state) {
                 std::ops::ControlFlow::Continue(next) => {
+                    // Re-anchor subsequent block steps to the live foreground window
+                    // so focus-changing sequences (e.g. Cmd+Space -> wait -> type_text)
+                    // do not fail with stale_target against the pre-block window.
+                    self.last = None;
+                    self.client_observation = None;
                     self.block = Some(run);
                     self.admit(next, reply);
                     return;
@@ -1773,8 +1925,13 @@ impl Owner {
             .await;
             // Settle the previous deferred comparison against this action's
             // pre-frame. Its post-frame must count only toward the current input.
+            // Never capture before Wait/WaitUntil so we don't freeze a pre-transition window.
             if outstanding
                 && matches!(result, Ok(AdmissionDecision::Allow))
+                && !matches!(
+                    update,
+                    Update::Ready(Action::Wait(_) | Action::WaitUntil { .. })
+                )
                 && let Err(error) = work.before().await
             {
                 result = Err(error);
@@ -1864,9 +2021,15 @@ impl Owner {
         // Always refresh immediately when this input could trigger the halt.
         work.post_action = reply.options.post_action;
         work.entry = entry;
+        let has_more_block_steps = self
+            .block
+            .as_ref()
+            .is_some_and(block::BlockRun::has_remaining);
+        let capture_post = reply.options.return_observation && !has_more_block_steps;
+        let post_action_settle = self.config.post_action_settle;
         let managed = work.post_action == PostAction::ClientManaged;
         let defer = self.progress.can_defer()
-            && !reply.options.return_observation
+            && !capture_post
             && (managed
                 || (approval.is_some()
                     && reply.tool.is_none()
@@ -1891,7 +2054,10 @@ impl Owner {
                     ActionFeedback::attach(&mut work, cues.clone());
                 }
                 let is_move = matches!(update, Update::Ready(Action::Move { .. }));
-                let waits = matches!(update, Update::Ready(Action::Wait(_)));
+                let waits = matches!(
+                    update,
+                    Update::Ready(Action::Wait(_) | Action::WaitUntil { .. })
+                );
                 let mut before = if acts || fixed.is_some() {
                     Some(work.before().await?)
                 } else {
@@ -1909,11 +2075,17 @@ impl Owner {
                     return Ok(result);
                 }
                 if waits
-                    && reply.tool.is_some()
+                    && (reply.tool.is_some() || capture_post)
                     && let ResultMsg::Executed { receipt, .. } = result
-                    && let Err(failure) = work.after(receipt).await
                 {
-                    return Ok(failure);
+                    match work.after(receipt).await {
+                        Ok(after) => {
+                            if capture_post && (reply.local() || reply.external) {
+                                reply.post_frame = Some(Box::new(after));
+                            }
+                        }
+                        Err(failure) => return Ok(failure),
+                    }
                 }
                 if let Some(before) = before {
                     if fixed.is_some() && matches!(result, ResultMsg::AppliedUnverified { .. }) {
@@ -1932,16 +2104,22 @@ impl Owner {
                         && work.continuous
                         && matches!(result, ResultMsg::Executed { receipt, .. } if work.last.as_ref().is_some_and(
                             |after| after.observation_id != before.observation_id
-                                && (!reply.options.return_observation || after.captured_at >= receipt.completed_at)
+                                && (!capture_post || after.captured_at >= receipt.completed_at)
                         ));
                     // Verified actions already captured their post-action observation.
-                    if !already_refreshed
-                        && let ResultMsg::Executed { receipt, .. } = result
-                        && let Err(failure) = work.after(receipt).await
-                    {
-                        // A missing compulsory sample cannot buy another action.
-                        progress = Some(gate::ActionProgress::Compared(false));
-                        return Ok(failure);
+                    if !already_refreshed && let ResultMsg::Executed { receipt, .. } = result {
+                        if capture_post && !post_action_settle.is_zero() {
+                            work.wait(async {
+                                tokio::time::sleep(post_action_settle).await;
+                                Ok::<(), ControlError>(())
+                            })
+                            .await?;
+                        }
+                        if let Err(failure) = work.after(receipt).await {
+                            // A missing compulsory sample cannot buy another action.
+                            progress = Some(gate::ActionProgress::Compared(false));
+                            return Ok(failure);
+                        }
                     }
                     if matches!(
                         result,
@@ -1951,7 +2129,7 @@ impl Owner {
                     ) && let Some(after) = &work.last
                         && before.observation_id != after.observation_id
                     {
-                        if reply.options.return_observation && (reply.local() || reply.external) {
+                        if capture_post && (reply.local() || reply.external) {
                             reply.post_frame = Some(Box::new(after.clone()));
                         }
                         let made_progress = gate::progressed_for(is_move, &before, after);

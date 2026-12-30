@@ -462,6 +462,7 @@ impl DaemonServer {
                 .voice_device
                 .as_ref()
                 .map_or_else(Default::default, |a| a.voice_device_state()),
+            pin: crate::control::pin::active_summary(),
         })
     }
     async fn refresh_panel(&self) {

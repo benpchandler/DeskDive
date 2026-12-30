@@ -378,6 +378,9 @@ impl Owner {
                     || self.command_origin.is_some()))
             || (matches!(self.status.state, Ready | Listening)
                 && (self.authority.current_owner().is_some() || self.browser_check.is_some()))
+            || (self.status.state == Ready
+                && self.config.auto_resume_on_user_idle.is_some()
+                && self.takeover_until.is_some_and(|until| at <= until))
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| at <= until))
     }
@@ -409,20 +412,45 @@ impl Owner {
             InputKind::Scroll { .. } => "scroll",
             InputKind::Key { .. } => "keyboard",
         };
+        if physical
+            && match &event.kind {
+                InputKind::Key { pressed, .. } => *pressed,
+                InputKind::Button {
+                    pressed,
+                    on_overlay,
+                    ..
+                } => *pressed && !*on_overlay,
+                InputKind::Scroll { delta } => *delta != 0,
+                InputKind::Motion { dx, dy } => dx.hypot(*dy) >= 2.0,
+            }
+        {
+            self.last_physical_input_at = Some(Instant::now());
+        }
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
-                if self
+                let double = self
                     .last_escape
                     .as_ref()
                     .and_then(|last| event.interval_since(last))
-                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
-                {
+                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW);
+                let idle_mcp = self.config.ignore_idle_escape
+                    && !running
+                    && self.status.state == Ready
+                    && self.pending.is_none()
+                    && self.remote.inflight.is_none()
+                    && self.job.is_none();
+                if idle_mcp && !double {
+                    return;
+                }
+                if double {
                     self.last_escape = None;
+                    self.auto_resume_at = None;
                     self.begin_takeover(source, input_class, running);
                     let _ = self.interrupt(Terminated).await;
                     return;
                 }
                 self.last_escape = Some(event);
+                self.auto_resume_at = None;
                 if !matches!(self.status.state, Paused | Terminated) {
                     self.begin_takeover(source, input_class, running);
                     let _ = self.pause_for(cause).await;
@@ -480,6 +508,14 @@ impl Owner {
                 delta != 0 && !owned
             }
         };
+        if physical
+            && self.status.state == Paused
+            && self.auto_resume_at.is_some()
+            && let Some(idle_window) = self.config.auto_resume_on_user_idle
+        {
+            self.auto_resume_at = Some(Instant::now() + idle_window);
+            return;
+        }
         let key_takeover = key_down
             && self.status.state == Running
             && !self.remote.active()
@@ -487,6 +523,15 @@ impl Owner {
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
             self.begin_takeover(source, input_class, running);
             let _ = self.pause_for(cause).await;
+            if physical && let Some(idle_window) = self.config.auto_resume_on_user_idle {
+                self.auto_resume_at = Some(Instant::now() + idle_window);
+                if self.uses_resident_hud() {
+                    let _ = crate::hud_session::notify_paused_default(
+                        true,
+                        Some("Paused · You have control".into()),
+                    );
+                }
+            }
         }
     }
 }

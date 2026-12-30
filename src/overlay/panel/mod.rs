@@ -127,6 +127,7 @@ pub enum PanelTarget {
     Language,
     Skin,
     Back,
+    Close,
     Action(PanelAction),
 }
 
@@ -216,6 +217,10 @@ impl Popover {
         let Some(target) = view.target_at(x, y) else {
             return (false, None);
         };
+        if matches!(target, PanelTarget::Close) {
+            self.reset();
+            return (true, None);
+        }
         self.hovered = None;
         self.dragging = None;
         if let Some((_, _, offset)) = self.picker.take() {
@@ -516,21 +521,91 @@ mod tests {
                         .pixel(b.width / 2, (5. * scale) as u32)
                         .unwrap()
                         .alpha(),
-                    245
+                    252
                 );
                 assert!(
                     view.targets()
                         .all(|(_, t)| !matches!(t, Skin | Action(ReplayHistory { .. })))
                 );
+                assert!(view.targets().any(|(_, t)| *t == Close));
                 let pause = target(&view, Action(Pause));
                 assert!(view.hit_test(pause.x - 1, pause.y).is_none());
                 assert_eq!(view.hit_test(pause.x, pause.y), Some(Pause));
                 assert_eq!(view.hit_test(pause.x + pause.width as i32, pause.y), None);
                 if locale == Locale::En && scale == 1. {
                     assert_eq!(b.width, 336);
-                    assert!(b.height >= 424);
+                    assert!(b.height >= 360 && b.height <= 424);
                 }
             }
         }
+    }
+
+    #[test]
+    fn close_button_is_present_in_main_and_picker_views_and_never_emits_quit() {
+        let mut fonts = font_system();
+        let mut panel = Popover::default();
+        let model = QuickPanel {
+            active_route: Some("Gemini Neon High · Antigravity".into()),
+            ..Default::default()
+        };
+        let main = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 2., &mut fonts)
+            .unwrap();
+        let close_rect = target(&main, Close);
+        assert!(close_rect.x > main.bounds.width as i32 - 90);
+        assert!(close_rect.y < 60);
+        // Close is local navigation, never a daemon PanelAction (never Quit).
+        assert_eq!(
+            main.hit_test(
+                close_rect.x + close_rect.width as i32 / 2,
+                close_rect.y + close_rect.height as i32 / 2
+            ),
+            None
+        );
+
+        // Open a picker sub-view and verify × close is also available there.
+        assert!(activate(&mut panel, &main, Mode).is_none());
+        let picker = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 2., &mut fonts)
+            .unwrap();
+        let picker_close = target(&picker, Close);
+        if let Ok(dir) = std::env::var("DESKDIVE_PANEL_PREVIEW_DIR") {
+            let save_pixmap = |pm: &tiny_skia::Pixmap, path: std::path::PathBuf| {
+                let mut raw = Vec::with_capacity(pm.data().len());
+                for px in pm.pixels() {
+                    let c = px.demultiply();
+                    raw.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+                }
+                if let Some(img) = image::RgbaImage::from_raw(pm.width(), pm.height(), raw) {
+                    let _ = img.save(path);
+                }
+            };
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            save_pixmap(&main.pixels, dir.join("quick_panel_ready.png"));
+            save_pixmap(&picker.pixels, dir.join("quick_panel_picker.png"));
+
+            let mut running = model.clone();
+            running.session_state = Some(SessionState::Running);
+            running.active_jobs = 2;
+            running.recording.state = crate::recording::RecordingState::Recording;
+            running.recording.elapsed_secs = Some(84);
+            running.last_trace = Some((uuid::Uuid::from_u128(1), 100));
+            let running_view = render(&running, Locale::En, PILL, SCREEN, 2., &mut fonts).unwrap();
+            save_pixmap(&running_view.pixels, dir.join("quick_panel_running.png"));
+
+            let mut paused = model.clone();
+            paused.session_state = Some(SessionState::Paused);
+            paused.settings.muted = true;
+            let paused_view = render(&paused, Locale::En, PILL, SCREEN, 2., &mut fonts).unwrap();
+            save_pixmap(&paused_view.pixels, dir.join("quick_panel_paused.png"));
+        }
+        let (changed, action) = panel.click(
+            &picker,
+            picker_close.x + picker_close.width as i32 / 2,
+            picker_close.y + picker_close.height as i32 / 2,
+        );
+        assert!(changed);
+        assert_eq!(action, None);
     }
 }

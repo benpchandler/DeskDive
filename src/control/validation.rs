@@ -139,15 +139,28 @@ impl ControlValidation {
                 tokio::time::Instant::now().checked_add(*delay).is_some(),
                 "Invalid wait",
             ),
+            Action::WaitUntil { max, until } => {
+                require(
+                    *max > std::time::Duration::ZERO
+                        && tokio::time::Instant::now().checked_add(*max).is_some(),
+                    "Invalid wait_until",
+                )?;
+                if let super::WaitCondition::App(name) = until {
+                    require(!name.trim().is_empty(), "wait_until.app must not be empty")?;
+                }
+                Ok(())
+            }
             Action::Inspect { target: None } | Action::Stop | Action::Clear => Ok(()),
         }
     }
 
     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
-        require(
-            (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
-            "Expected 1 to 3 steps",
-        )?;
+        if !(1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()) {
+            return Err(ControlError::InvalidRequest(format!(
+                "Expected 1 to {} steps",
+                ActionBlock::MAX_STEPS
+            )));
+        }
         block
             .steps()
             .iter()

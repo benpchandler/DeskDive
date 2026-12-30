@@ -50,6 +50,7 @@ pub enum ReviewReason {
 #[serde(rename_all = "snake_case")]
 pub enum PolicyReason {
     AppNotAllowed,
+    PinDenied,
     UrlHostNotAllowed,
     ActionNotAllowed,
     IdentityUnavailable,
@@ -63,7 +64,7 @@ pub enum PolicyReason {
 impl PolicyReason {
     pub const fn message_key(self) -> crate::i18n::MsgKey {
         match self {
-            Self::AppNotAllowed => crate::i18n::MsgKey::PolicyAppNotAllowed,
+            Self::AppNotAllowed | Self::PinDenied => crate::i18n::MsgKey::PolicyAppNotAllowed,
             Self::UrlHostNotAllowed => crate::i18n::MsgKey::PolicyUrlHostNotAllowed,
             Self::ActionNotAllowed => crate::i18n::MsgKey::PolicyActionNotAllowed,
             Self::IdentityUnavailable => crate::i18n::MsgKey::PolicyIdentityUnavailable,
@@ -79,6 +80,7 @@ impl PolicyReason {
         match self {
             Self::ProtectedEntry => RefusalCode::ProtectedEntry,
             Self::EntryEvidenceRequired => RefusalCode::EntryEvidenceRequired,
+            Self::PinDenied => RefusalCode::PinDenied,
             Self::EvaluatorUnavailable => RefusalCode::PolicyUnavailable,
             Self::Expired => RefusalCode::StaleContext,
             Self::AppNotAllowed
@@ -302,7 +304,26 @@ impl PolicyGate {
         {
             return Err(RefusalCode::StaleContext);
         }
-        if original.target != live.target
+        let target_matches = if live.action.targets_point() {
+            original.target == live.target
+        } else {
+            // Non-spatial keyboard/text actions remain bound to the same process
+            // even while that process resizes or opens an auxiliary sibling panel
+            // (e.g. Spotlight autocomplete results or Mail sheets).
+            original.target.observation == live.target.observation
+                && original.target.anchor == live.target.anchor
+                && original.target.evidence.binding == live.target.evidence.binding
+                && original.target.evidence.topology_revision
+                    == live.target.evidence.topology_revision
+                && original.target.evidence.layout_revision == live.target.evidence.layout_revision
+                && original.target.evidence.source_revision == live.target.evidence.source_revision
+                && crate::desktop::same_process_foreground(
+                    original.target.evidence.foreground.as_ref(),
+                    live.target.evidence.foreground.as_ref(),
+                )
+                && original.target.evidence.hit == live.target.evidence.hit
+        };
+        if !target_matches
             || original.destination != live.destination
             || original.action != live.action
         {
@@ -315,17 +336,28 @@ impl PolicyGate {
             .map_err(PolicyReason::refusal_code)?;
         // A fresh sample has a different monotonic timestamp. Compare the
         // actual findings only, after updating positive protection above.
-        let finding = |e: &Option<EntryEvidence>| {
-            e.as_ref().map(|v| {
-                (
-                    v.window.clone(),
-                    v.sample.source,
-                    v.sample.state,
-                    v.sample.reason,
-                )
-            })
+        let entry_matches = match (&original.entry, &live.entry) {
+            (None, None) => true,
+            (Some(orig), Some(cur)) => {
+                let window_matches = if live.action.targets_point() {
+                    orig.window == cur.window
+                } else {
+                    crate::desktop::same_process_foreground(
+                        orig.window.as_ref(),
+                        cur.window.as_ref(),
+                    )
+                };
+                let sample_matches = orig.sample.source == cur.sample.source
+                    && ((orig.sample.state == cur.sample.state
+                        && orig.sample.reason == cur.sample.reason)
+                        || (orig.sample.state == crate::desktop::EntryState::UnknownFocus
+                            && cur.sample.state == crate::desktop::EntryState::Clear
+                            && cur.sample.reason.is_none()));
+                window_matches && sample_matches
+            }
+            _ => false,
         };
-        if finding(&original.entry) != finding(&live.entry) {
+        if !entry_matches {
             return Err(RefusalCode::StaleTarget);
         }
         Ok(bound.decision.combine(local))
@@ -345,6 +377,37 @@ impl PolicyGate {
         }
         let entry =
             state.check_entry(request, self.settings.require_verified_non_protected_entry)?;
+        if crate::control::pin::is_pinned() {
+            match &request.action {
+                PolicyAction::Native(ResolvedStep::LaunchApp(app)) => {
+                    if crate::control::pin::check_live_native("launch_app", app).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                PolicyAction::Native(ResolvedStep::OpenUrl(url)) => {
+                    if crate::control::pin::check_live_native("open_url", url).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                PolicyAction::Native(ResolvedStep::FocusWindow(target)) => {
+                    if crate::control::pin::check_live_native("focus_window", target).is_err() {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+                _ => {
+                    let window = if request.action.targets_point() {
+                        request.target.evidence.hit.as_ref()
+                    } else {
+                        request.target.evidence.foreground.as_ref()
+                    };
+                    if let Some(pid) = window.and_then(|w| w.process_id)
+                        && crate::control::pin::check_live_pid(pid as i32).is_err()
+                    {
+                        return Err(PolicyReason::PinDenied);
+                    }
+                }
+            }
+        }
         let config = &state.config;
         if config.denied_actions.contains(&class) {
             return Err(PolicyReason::ActionNotAllowed);

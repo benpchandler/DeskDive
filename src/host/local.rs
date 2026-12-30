@@ -294,7 +294,11 @@ impl Host for LocalHost {
             }?;
             // Bound optional feedback before encoding, without losing the applied outcome.
             let observation = if options.return_observation
-                && matches!(outcome, SubmissionOutcome::Applied { .. })
+                && matches!(
+                    outcome,
+                    SubmissionOutcome::Applied { .. }
+                        | SubmissionOutcome::Block(crate::control::BlockOutcome::Completed { .. })
+                )
                 && let Some(frame) = frame
             {
                 inline_observation(frame, self.jpeg_encodes.clone()).await
@@ -330,6 +334,10 @@ impl Host for LocalHost {
     }
 }
 
+const INLINE_MAX_WIDTH: u32 = 1280;
+const INLINE_MAX_HEIGHT: u32 = 800;
+const INLINE_JPEG_QUALITY: u8 = 75;
+
 pub(crate) async fn inline_observation(
     frame: Observation,
     encodes: Arc<AtomicU64>,
@@ -337,10 +345,43 @@ pub(crate) async fn inline_observation(
     if frame.frame.len() > FRAME_HISTORY_BYTES {
         return None;
     }
-    tokio::task::spawn_blocking(move || encode(frame, None, &encodes))
+    tokio::task::spawn_blocking(move || encode_inline(frame, &encodes))
         .await
         .ok()?
         .ok()
+}
+
+fn encode_inline(
+    obs: Observation,
+    encodes: &AtomicU64,
+) -> Result<HostObservation, HostError> {
+    let (w, h) = obs.frame.dimensions();
+    let resized = if w > INLINE_MAX_WIDTH || h > INLINE_MAX_HEIGHT {
+        let scale = (INLINE_MAX_WIDTH as f64 / w as f64).min(INLINE_MAX_HEIGHT as f64 / h as f64);
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        Some(image::imageops::resize(
+            &*obs.frame,
+            nw,
+            nh,
+            image::imageops::FilterType::Triangle,
+        ))
+    } else {
+        None
+    };
+    let mut image = Vec::new();
+    encodes.fetch_add(1, Ordering::Relaxed);
+    JpegEncoder::new_with_quality(&mut image, INLINE_JPEG_QUALITY)
+        .encode_image(resized.as_ref().unwrap_or(&obs.frame))
+        .map_err(|e| HostError::Unavailable(e.to_string()))?;
+    Ok(HostObservation {
+        observation_id: obs.observation_id,
+        bounds: obs.bounds,
+        image,
+        monitors: obs.monitors,
+        active_window: obs.active_window,
+        pointer: obs.pointer,
+    })
 }
 
 fn encode(

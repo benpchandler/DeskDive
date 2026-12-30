@@ -18,10 +18,14 @@ mod filter;
 mod monitor;
 pub(crate) mod objc;
 pub(crate) mod protected;
-mod screen;
+pub(crate) mod screen;
 pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
-pub(crate) use screen::{capture_capabilities, screens};
+pub(crate) use screen::{
+    capture_capabilities, capture_for_hud_session, clear_resident_hud_canvas,
+    current_hud_window_ids, find_window_bounds_by_app, screens, set_resident_hud_canvas,
+    stop_resident_stream,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hud {
@@ -241,22 +245,32 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> CFRef;
+    fn AXUIElementCreateApplication(pid: i32) -> CFRef;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFRef, attribute: CFRef, value: CFRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFRef;
+    fn CFRetain(value: CFRef) -> CFRef;
     fn CFRelease(value: CFRef);
     fn CFEqual(a: CFRef, b: CFRef) -> u8;
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
     fn CFGetTypeID(value: CFRef) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(value: CFRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
     fn CFStringGetCString(value: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(url: CFRef) -> CFRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: CFRef, number_type: isize, out: *mut c_void) -> u8;
 }
 
 struct OwnedCF(CFRef);
@@ -279,6 +293,37 @@ impl OwnedCF {
             return Err(QueryFailed);
         }
         Self(system).element()
+    }
+
+    fn application(pid: i32) -> Result<Self, ProtectedEntryReason> {
+        if pid <= 0 {
+            return Err(QueryFailed);
+        }
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return Err(QueryFailed);
+        }
+        Self(app).element()
+    }
+
+    fn retain_clone(&self) -> Self {
+        Self(unsafe { CFRetain(self.0) })
+    }
+
+    /// Ask Chromium/Electron apps (Tuile, VS Code, Slack, Antigravity, Grok Bot)
+    /// to expose their live DOM accessibility tree and focused controls.
+    fn enable_manual_accessibility(&self) {
+        unsafe {
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXManualAccessibility".as_ptr(),
+                UTF8,
+            );
+            if !key.is_null() {
+                let key = Self(key);
+                let _ = AXUIElementSetAttributeValue(self.0, key.0, kCFBooleanTrue);
+            }
+        }
     }
 
     fn element(self) -> Result<Self, ProtectedEntryReason> {
@@ -340,6 +385,76 @@ impl OwnedCF {
         }
     }
 
+    fn cf_string_to_rust(cf_str: CFRef, max_bytes: usize) -> Option<String> {
+        unsafe {
+            if cf_str.is_null() || CFGetTypeID(cf_str) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(cf_str);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let cap = (CFStringGetMaximumSizeForEncoding(len, UTF8) as usize)
+                .saturating_add(1)
+                .min(max_bytes.max(64));
+            let mut buf = vec![0u8; cap];
+            if CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as isize,
+                UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_str()
+                .ok()
+                .map(ToOwned::to_owned)
+        }
+    }
+
+    fn long_string(&self, name: &CStr, max_bytes: usize) -> Result<Option<String>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        Ok(Self::cf_string_to_rust(value.0, max_bytes))
+    }
+
+    fn url_string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            let tid = CFGetTypeID(value.0);
+            if tid == CFURLGetTypeID() {
+                let s = CFURLGetString(value.0);
+                return Ok(Self::cf_string_to_rust(s, 4096));
+            }
+            if tid == CFStringGetTypeID() {
+                return Ok(Self::cf_string_to_rust(value.0, 4096));
+            }
+        }
+        Ok(None)
+    }
+
+    fn int_value(&self, name: &CStr) -> Result<Option<i64>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            if CFGetTypeID(value.0) != CFNumberGetTypeID() {
+                return Ok(None);
+            }
+            let mut out: i64 = 0;
+            // kCFNumberSInt64Type = 4
+            if CFNumberGetValue(value.0, 4, (&mut out as *mut i64).cast()) != 0 {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     fn focused_control(
         &self,
         foreground: &Foreground<Self>,
@@ -354,32 +469,76 @@ impl OwnedCF {
             role.as_deref(),
             subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
         )?;
-        if control.pid()? != foreground.pid
-            || control.required_element(c"AXWindow")? != foreground.window
-        {
+        if control.pid()? != foreground.pid {
             return Err(QueryFailed);
+        }
+        // Accept sibling windows owned by the exact same foreground process (e.g.
+        // Apple Mail's Cmd+N compose window vs main viewer, or native sheets),
+        // while still failing closed if AXWindow belongs to a different process.
+        if let Ok(Some(ctrl_win)) = control.attribute(c"AXWindow") {
+            let ctrl_win = ctrl_win.element()?;
+            if ctrl_win.pid()? != foreground.pid {
+                return Err(QueryFailed);
+            }
         }
         Ok(Some(control))
     }
 
     fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
-        let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
-        let app = protected::ax_focused_application(status, value)?.element()?;
-        let pid = app.pid()?;
-        let window = app.required_element(c"AXFocusedWindow")?;
-        if window.pid()? != pid {
-            return Err(QueryFailed);
+        self.foreground_inner(false)
+    }
+
+    fn foreground_for_snapshot(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        self.foreground_inner(true)
+    }
+
+    fn foreground_inner(
+        &self,
+        allow_main_fallback: bool,
+    ) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        let resolve_app = |app: Self| -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+            app.enable_manual_accessibility();
+            let pid = app.pid()?;
+            let window = match app.required_element(c"AXFocusedWindow") {
+                Ok(w) => w,
+                Err(_) if allow_main_fallback => app.required_element(c"AXMainWindow")?,
+                Err(err) => app.required_element(c"AXMainWindow").map_err(|_| err)?,
+            };
+            if window.pid()? != pid {
+                return Err(QueryFailed);
+            }
+            let (application, window_id) = window.quartz_identity(pid)?;
+            Ok((
+                app,
+                Foreground {
+                    pid,
+                    application,
+                    window_id,
+                    window,
+                },
+            ))
+        };
+
+        // Try system AXFocusedApplication first; if it fails or points at a windowless
+        // system process (e.g. Siri AI after Spotlight dismisses on macOS 27) with no
+        // AXFocusedWindow/AXMainWindow, fall back to the live frontmost Quartz app PID
+        // without ever downgrading SecureInput/SecureField/Untrusted.
+        if let Ok(app) = self
+            .copy_attribute(c"AXFocusedApplication")
+            .and_then(|(status, value)| protected::ax_focused_application(status, value)?.element())
+        {
+            match resolve_app(app) {
+                Ok(res) => return Ok(res),
+                Err(
+                    err @ (ProtectedEntryReason::SecureInput
+                    | ProtectedEntryReason::SecureField
+                    | ProtectedEntryReason::Untrusted),
+                ) => return Err(err),
+                Err(_) => {}
+            }
         }
-        let (application, window_id) = window.quartz_identity(pid)?;
-        Ok((
-            app,
-            Foreground {
-                pid,
-                application,
-                window_id,
-                window,
-            },
-        ))
+        let pid = screen::frontmost_app_pid_fallback().ok_or(QueryFailed)?;
+        resolve_app(Self::application(pid)?)
     }
 
     fn frame(&self, can_continue: impl FnOnce() -> bool) -> Result<CGRect, ProtectedEntryReason> {
@@ -404,17 +563,20 @@ impl OwnedCF {
         Ok(frame)
     }
 
-    // Match the same frontmost layer-zero window as screen::active_window.
-    // AX and Quartz both report global points, including on mixed-DPI desktops.
+    // Match the same frontmost window as screen::active_window (layer-0 apps first,
+    // preferring exact rect match, then best-overlap layer-0 fallback for native AppKit
+    // windows like Mail compose whose toolbar/shadow AX frame differs slightly from Quartz,
+    // then elevated launcher panels like Spotlight/Siri in unpinned mode).
     fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
         use core_graphics::window;
         use objc::{Pool, msg};
         unsafe extern "C" {
             fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
-            fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
         }
         let frame = self.frame(|| true)?;
         let _pool = Pool::new();
+        let allow_elevated = !crate::control::pin::is_pinned() && pid as u32 != std::process::id();
+        let mut candidates: Vec<(i32, CGRect, u32, String)> = Vec::new();
         unsafe {
             let list = window::copy_window_info(
                 window::kCGWindowListOptionOnScreenOnly
@@ -424,18 +586,14 @@ impl OwnedCF {
             .ok_or(QueryFailed)?;
             for dict in &list {
                 let value = |key| CFDictionaryGetValue(*dict, key);
-                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
-                    || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
-                {
+                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid {
                     continue;
                 }
+                let layer = msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32);
                 let bounds = value(window::kCGWindowBounds.cast());
                 let mut rect = CGRect::default();
-                if bounds.is_null()
-                    || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
-                    || !CGRectEqualToRect(frame, rect)
-                {
-                    return Err(QueryFailed);
+                if bounds.is_null() || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect) {
+                    continue;
                 }
                 let id = msg!(
                     value(window::kCGWindowNumber.cast()),
@@ -448,19 +606,106 @@ impl OwnedCF {
                     *const c_char
                 );
                 if name.is_null() || id == 0 {
-                    return Err(QueryFailed);
+                    continue;
                 }
-                return Ok((
-                    CStr::from_ptr(name)
-                        .to_str()
-                        .map_err(|_| QueryFailed)?
-                        .to_owned(),
-                    id,
-                ));
+                let Ok(owner) = CStr::from_ptr(name).to_str() else {
+                    continue;
+                };
+                candidates.push((layer, rect, id, owner.to_owned()));
             }
         }
-        Err(QueryFailed)
+        select_quartz_window(frame, &candidates, allow_elevated).ok_or(QueryFailed)
     }
+}
+
+fn rect_overlap_area(a: CGRect, b: CGRect) -> f64 {
+    let x0 = a.origin.x.max(b.origin.x);
+    let y0 = a.origin.y.max(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    if x1 <= x0 || y1 <= y0 {
+        0.0
+    } else {
+        (x1 - x0) * (y1 - y0)
+    }
+}
+
+fn rect_equal(a: CGRect, b: CGRect) -> bool {
+    a.origin.x == b.origin.x
+        && a.origin.y == b.origin.y
+        && a.size.width == b.size.width
+        && a.size.height == b.size.height
+}
+
+/// Select the best Quartz window candidate for an AX window `frame` owned by the target PID.
+/// Priority:
+///   1. Exact `layer == 0` rect match.
+///   2. Highest-overlap `layer == 0` window (handles Mail/AppKit toolbar & animation insets).
+///   3. Frontmost `layer == 0` window in z-order (if mid-animation with non-overlapping rect).
+///   4. Elevated (`0 < layer < 24`) exact or overlapping panel when `allow_elevated` is true.
+fn select_quartz_window(
+    frame: CGRect,
+    candidates: &[(i32, CGRect, u32, String)],
+    allow_elevated: bool,
+) -> Option<(String, u32)> {
+    // 1. Exact layer-0 match
+    for (layer, rect, id, owner) in candidates {
+        if *layer == 0 && rect_equal(frame, *rect) {
+            return Some((owner.clone(), *id));
+        }
+    }
+    // 2. Best overlapping layer-0 window
+    let mut best_layer0: Option<(f64, String, u32)> = None;
+    let mut first_layer0: Option<(String, u32)> = None;
+    for (layer, rect, id, owner) in candidates {
+        if *layer != 0 {
+            continue;
+        }
+        if first_layer0.is_none() && rect.size.width >= 20.0 && rect.size.height >= 20.0 {
+            first_layer0 = Some((owner.clone(), *id));
+        }
+        let area = rect_overlap_area(frame, *rect);
+        if area > 0.0
+            && best_layer0
+                .as_ref()
+                .is_none_or(|(best_area, _, _)| area > *best_area)
+        {
+            best_layer0 = Some((area, owner.clone(), *id));
+        }
+    }
+    if let Some((_, owner, id)) = best_layer0 {
+        return Some((owner, id));
+    }
+    // 3. Frontmost layer-0 window
+    if let Some(found) = first_layer0 {
+        return Some(found);
+    }
+    // 4. Elevated launcher panel (e.g. Spotlight / Siri / Raycast)
+    if allow_elevated {
+        for (layer, rect, id, owner) in candidates {
+            if *layer > 0 && *layer < 24 && rect_equal(frame, *rect) {
+                return Some((owner.clone(), *id));
+            }
+        }
+        let mut best_elev: Option<(f64, String, u32)> = None;
+        for (layer, rect, id, owner) in candidates {
+            if *layer <= 0 || *layer >= 24 {
+                continue;
+            }
+            let area = rect_overlap_area(frame, *rect);
+            if area > 0.0
+                && best_elev
+                    .as_ref()
+                    .is_none_or(|(best_area, _, _)| area > *best_area)
+            {
+                best_elev = Some((area, owner.clone(), *id));
+            }
+        }
+        if let Some((_, owner, id)) = best_elev {
+            return Some((owner, id));
+        }
+    }
+    None
 }
 
 fn source(preflight: bool) -> Result<CGEventSource, DesktopError> {
@@ -593,12 +838,26 @@ impl MacDesktop {
             .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))
     }
 
+    fn check_pin_pointer(&self, action: &str, location: CGPoint) -> Result<(), DesktopError> {
+        if !crate::control::pin::is_pinned() {
+            return Ok(());
+        }
+        let screens = self.screens.read().unwrap().clone();
+        let owner = screen::owner_under_point(&screens, location);
+        crate::control::pin::check_live_pointer(action, location.x, location.y, owner.as_ref())
+            .map_err(|denial| DesktopError::PinDenied(denial.to_string()))
+    }
+
     fn post_button(
         &self,
         button: MouseButton,
         pressed: bool,
         location: CGPoint,
     ) -> Result<(), DesktopError> {
+        // Always allow release edges through so buttons never get stuck.
+        if pressed {
+            self.check_pin_pointer("click", location)?;
+        }
         let (b, down, up, _) = button_events(button);
         let event = CGEvent::new_mouse_event(
             source(pressed)?,
@@ -636,7 +895,30 @@ impl Driver for MacDesktop {
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         let current = self.screens.read().unwrap().clone();
+        if self.exclusions().is_empty()
+            && let Some(single) = current.iter().find(|s| s.pixels == bounds)
+            && let Some((img, _warm, _ms)) =
+                crate::hud_session::try_capture_default(single.id, bounds, None)
+        {
+            return Ok(img);
+        }
         screen::capture(&current, bounds)
+    }
+
+    fn capture_scaled(
+        &self,
+        bounds: Rect,
+        target_size: (u32, u32),
+    ) -> Result<RgbaImage, DesktopError> {
+        let current = self.screens.read().unwrap().clone();
+        if self.exclusions().is_empty()
+            && let Some(single) = current.iter().find(|s| s.pixels == bounds)
+            && let Some((img, _warm, _ms)) =
+                crate::hud_session::try_capture_default(single.id, bounds, Some(target_size))
+        {
+            return Ok(img);
+        }
+        screen::capture_scaled(&current, bounds, target_size)
     }
 
     fn probe_app_exclusion(&self, source: Rect, apps: &[String]) -> AppCoverage {
@@ -705,6 +987,9 @@ impl Driver for MacDesktop {
             }
             None => (Button::Left, Event::MouseMoved),
         };
+        if held.is_some() {
+            self.check_pin_pointer("drag", p)?;
+        }
         let event = CGEvent::new_mouse_event(device, kind, p, button).map_err(event_error)?;
         let state = self.input.lock().unwrap();
         if state.held.last().copied() != held {
@@ -739,6 +1024,7 @@ impl Driver for MacDesktop {
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
         let p = cursor()?;
         check_access()?;
+        self.check_pin_pointer("scroll", p)?;
         // The create-rule event is released after posting, just as CGEvent::drop does.
         unsafe {
             let wheel = CGEventCreateScrollWheelEvent2(
@@ -798,6 +1084,24 @@ impl Driver for MacDesktop {
             .lock()
             .unwrap()
             .send_key(key, stroke, pressed, |flags| {
+                // Always allow release edges through so keys never get stuck.
+                if pressed && crate::control::pin::is_pinned() {
+                    let mut held_mods = Vec::new();
+                    if flags.contains(Flags::CGEventFlagCommand) {
+                        held_mods.push("Cmd".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagControl) {
+                        held_mods.push("Ctrl".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagAlternate) {
+                        held_mods.push("Option".to_owned());
+                    }
+                    if flags.contains(Flags::CGEventFlagShift) {
+                        held_mods.push("Shift".to_owned());
+                    }
+                    crate::control::pin::check_live_keyboard("key", Some(key), &held_mods)
+                        .map_err(|denial| DesktopError::PinDenied(denial.to_string()))?;
+                }
                 event.set_flags(flags);
                 post(&event);
                 Ok(())
@@ -813,6 +1117,9 @@ impl Driver for MacDesktop {
             text,
             || Driver::text_entry_evidence(self),
             |ch| {
+                // Re-check pin before every character so focus changes mid-text stop immediately.
+                crate::control::pin::check_live_keyboard("text", None, &[])
+                    .map_err(|denial| DesktopError::PinDenied(denial.to_string()))?;
                 // Only the probe may outlive cancellation. Post both edges together
                 // on the applying task after it regains control.
                 let source = source(true)?;
@@ -1043,5 +1350,43 @@ mod tests {
         assert_eq!(keycode("F12").unwrap(), KeyCode::F12);
         assert!(keycode("F0").is_err());
         assert!(keycode("unknown").is_err());
+    }
+
+    #[test]
+    fn select_quartz_window_prefers_exact_then_best_overlap_for_appkit_insets() {
+        let mk = |x: f64, y: f64, w: f64, h: f64| {
+            CGRect::new(
+                &CGPoint::new(x, y),
+                &core_graphics::geometry::CGSize::new(w, h),
+            )
+        };
+        let compose_ax = mk(200.0, 120.0, 720.0, 540.0);
+        // Mail compose window shifted 2pt by unified toolbar/shadow vs main viewer.
+        let non_overlapping_viewer = vec![
+            (0, mk(198.0, 118.0, 724.0, 544.0), 401, "Mail".into()),
+            (0, mk(1000.0, 40.0, 600.0, 800.0), 400, "Mail".into()),
+        ];
+        assert_eq!(
+            select_quartz_window(compose_ax, &non_overlapping_viewer, true),
+            Some(("Mail".into(), 401))
+        );
+        // Exact match always wins over any larger overlapping window.
+        let with_exact = vec![
+            (0, mk(40.0, 40.0, 1200.0, 800.0), 400, "Mail".into()),
+            (0, compose_ax, 402, "Mail".into()),
+        ];
+        assert_eq!(
+            select_quartz_window(compose_ax, &with_exact, true),
+            Some(("Mail".into(), 402))
+        );
+        // Elevated Spotlight panel with 1px animation delta matches when allow_elevated=true,
+        // and is rejected when allow_elevated=false.
+        let spotlight = vec![(20, mk(500.0, 201.0, 680.0, 420.0), 900, "Spotlight".into())];
+        let spot_ax = mk(500.0, 200.0, 680.0, 68.0);
+        assert_eq!(
+            select_quartz_window(spot_ax, &spotlight, true),
+            Some(("Spotlight".into(), 900))
+        );
+        assert_eq!(select_quartz_window(spot_ax, &spotlight, false), None);
     }
 }

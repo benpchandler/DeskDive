@@ -40,7 +40,10 @@ pub use geometry::{CoordinateMapper, LogicalPoint};
 pub use index::{ObservationIndex, ObservationRef, ObservationStamp};
 #[cfg(target_os = "macos")]
 pub use macos::MacDesktop;
-pub use preflight::{CheckResult, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity};
+pub use preflight::{
+    CheckResult, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity,
+    same_process_foreground,
+};
 pub use semantic::{EntryEvidence, EntryReason, EntrySource, EntryState, SemanticSnapshot};
 pub use viewport::{CoordinateSpace, ObservationViewport, ViewId, ViewRegion};
 #[cfg(target_os = "windows")]
@@ -245,6 +248,11 @@ pub trait DesktopBackend: Send + Sync {
 
     fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
         frame.active_window.as_ref().map(WindowIdentity::from)
+    }
+
+    /// Lightweight live foreground window lookup (used by dynamic `wait_until` polling).
+    fn live_foreground(&self) -> Option<WindowIdentity> {
+        None
     }
 
     fn hit_window(
@@ -714,6 +722,8 @@ pub enum DesktopError {
     InvalidInput(String),
     #[error("{0:?}")]
     Preflight(crate::control::RefusalCode),
+    #[error("{0}")]
+    PinDenied(String),
     #[error("Desktop operation cancelled")]
     Cancelled,
     #[error("Desktop operation failed: {0}")]

@@ -70,6 +70,28 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
     pub hud_scale: Option<f32>,
 
+    /// Pin desktop actuation to specific running process IDs (comma-separated or repeatable).
+    /// Strictly immutable after launch; fails startup if any PID is not running.
+    #[arg(
+        long = "allow-pid",
+        alias = "allow-pids",
+        global = true,
+        value_delimiter = ',',
+        value_name = "PID"
+    )]
+    pub allow_pids: Vec<i32>,
+
+    /// Pin desktop actuation to currently running apps by bundle ID, display name, or .app path
+    /// (comma-separated or repeatable). Resolved once at launch; fails startup if any app is not running.
+    #[arg(
+        long = "allow-apps",
+        alias = "allow-app",
+        global = true,
+        value_delimiter = ',',
+        value_name = "APP"
+    )]
+    pub allow_apps: Vec<String>,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -106,6 +128,9 @@ pub enum Command {
     #[command(subcommand)]
     /// Manage the resident daemon.
     Daemon(DaemonCommand),
+    #[command(subcommand, name = "hud-session")]
+    /// Manage the lightweight resident Control HUD and warm capture host.
+    HudSession(HudSessionCommand),
     /// Manage persistent profile memory.
     Memory {
         #[command(subcommand)]
@@ -169,6 +194,9 @@ pub enum Command {
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
+        /// Optional script or notes file to load into the floating Teleprompter panel.
+        #[arg(long, value_name = "FILE")]
+        teleprompter: Option<PathBuf>,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
@@ -219,6 +247,26 @@ fn hud_scale(value: &str) -> Result<f32, &'static str> {
 }
 
 impl Cli {
+    /// Serialize launch-time pin flags for forwarding to spawned resident processes.
+    pub fn pin_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if !self.allow_pids.is_empty() {
+            let joined = self
+                .allow_pids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            args.push("--allow-pid".into());
+            args.push(joined);
+        }
+        if !self.allow_apps.is_empty() {
+            args.push("--allow-apps".into());
+            args.push(self.allow_apps.join(","));
+        }
+        args
+    }
+
     pub fn hud_options(&self, config: &AppConfig) -> overlay::HudOptions {
         let ui = &config.ui;
         overlay::HudOptions {
@@ -322,6 +370,16 @@ pub enum DaemonCommand {
     Stop,
     Status,
     Logs,
+}
+
+#[derive(Subcommand)]
+pub enum HudSessionCommand {
+    /// Run the resident Control HUD host in the foreground (spawned automatically by MCP).
+    Run,
+    /// Show whether a resident Control HUD host is currently armed.
+    Status,
+    /// Stop and revoke the resident Control HUD host and dismiss the HUD.
+    Stop,
 }
 #[derive(Subcommand, Default)]
 pub enum MemoryCommand {

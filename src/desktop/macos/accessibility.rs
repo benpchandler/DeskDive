@@ -47,8 +47,25 @@ pub(in crate::desktop) fn entry(
     let _pool = objc::Pool::new();
     let system = OwnedCF::system()?;
     let (app, before) = system.foreground()?;
-    let system_focus = system.focused_control(&before);
     let app_focus = app.focused_control(&before);
+    let system_focus = match system.focused_control(&before) {
+        // On macOS 27 headless worker threads, system-wide AXFocusedUIElement can
+        // return kAXErrorCannotComplete (-25204) while per-PID AX succeeds.
+        // Never downgrade a Protected (SecureField/SecureInput) finding.
+        Err(QueryFailed)
+            if !matches!(
+                app_focus,
+                Err(ProtectedEntryReason::SecureField | ProtectedEntryReason::SecureInput)
+            ) =>
+        {
+            match &app_focus {
+                Ok(Some(ctrl)) => Ok(Some(ctrl.retain_clone())),
+                Ok(None) => Ok(None),
+                Err(err) => Err(*err),
+            }
+        }
+        other => other,
+    };
     let (_, after) = system.foreground()?;
     check_trust()?;
     let window = identity(&before, bundle)?;
@@ -65,8 +82,26 @@ pub(in crate::desktop) fn root(
 ) -> Result<(WindowIdentity, impl Element), ProtectedEntryReason> {
     check_trust()?;
     let _pool = objc::Pool::new();
-    let (_, focus) = OwnedCF::system()?.foreground()?;
+    let (_, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
     let window = identity(&focus, bundle)?;
+    Ok((
+        window,
+        Node {
+            element: focus.window,
+            pid: focus.pid,
+            screens,
+        },
+    ))
+}
+
+pub(in crate::desktop) fn page_root(
+    screens: &[Screen],
+) -> Result<(WindowIdentity, impl crate::desktop::semantic::page::PageElement + '_), ProtectedEntryReason>
+{
+    check_trust()?;
+    let _pool = objc::Pool::new();
+    let (_, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
+    let window = identity(&focus, false)?;
     Ok((
         window,
         Node {
@@ -81,6 +116,61 @@ struct Node<'a> {
     element: OwnedCF,
     pid: i32,
     screens: &'a [Screen],
+}
+
+impl crate::desktop::semantic::page::PageElement for Node<'_> {
+    fn role(&self) -> Option<String> {
+        self.element.string(c"AXRole").ok().flatten()
+    }
+
+    fn is_protected(&self, role: &str) -> bool {
+        let subrole = self.element.string(c"AXSubrole");
+        protected::check_roles(
+            Some(role),
+            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
+        )
+        .is_err()
+    }
+
+    fn title(&self) -> Option<String> {
+        self.element.long_string(c"AXTitle", 2048).ok().flatten()
+    }
+
+    fn description(&self) -> Option<String> {
+        self.element
+            .long_string(c"AXDescription", 2048)
+            .ok()
+            .flatten()
+    }
+
+    fn static_text_value(&self) -> Option<String> {
+        self.element.long_string(c"AXValue", 8192).ok().flatten()
+    }
+
+    fn heading_level(&self) -> Option<u8> {
+        self.element
+            .int_value(c"AXValue")
+            .ok()
+            .flatten()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| (1..=6).contains(&v))
+    }
+
+    fn url(&self) -> Option<String> {
+        self.element
+            .url_string(c"AXURL")
+            .ok()
+            .flatten()
+            .or_else(|| self.element.url_string(c"AXDocument").ok().flatten())
+    }
+
+    fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect> {
+        Element::bounds(self, can_continue)
+    }
+
+    fn children(&self, limit: usize, can_continue: impl FnMut() -> bool) -> Vec<Self> {
+        Element::children(self, limit, can_continue).unwrap_or_default()
+    }
 }
 
 impl Element for Node<'_> {

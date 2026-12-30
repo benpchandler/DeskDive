@@ -142,11 +142,178 @@ enum Command {
     ForceHide,
     #[allow(dead_code)]
     ForceRestore,
+    SetAgentNote(Option<surfaces::AgentNote>),
+    SetWindowAttention(Option<surfaces::WindowAttention>),
+    SetActiveRoute(Option<String>),
+    SetStatusOverride(Option<Arc<str>>),
+    SetLiveStatus {
+        active: bool,
+        status: Option<Arc<str>>,
+        progress: Option<(u16, u16)>,
+    },
+    SetLivePaused {
+        paused: bool,
+        status: Option<Arc<str>>,
+        progress: Option<(u16, u16)>,
+    },
+    EmitLiveCue(HudCueKind),
+    DismissLiveHud,
+    EnsureVisible,
     Hide,
     Restore,
 }
 
 type Reply = Box<dyn FnOnce(ResultOf<()>) + Send>;
+type LiveHook = (
+    std::sync::Weak<mpsc::Sender<(Command, Reply)>>,
+    Option<Arc<dyn Fn() + Send + Sync>>,
+);
+
+static LIVE_OVERLAY: std::sync::LazyLock<Mutex<Option<LiveHook>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// Publish a live Synchronized Agent On-Screen Note directly to the running NativeOverlay,
+/// triggering an immediate canvas redraw (even if overlay_annotate has zero shapes).
+pub fn publish_live_agent_note(note: Option<surfaces::AgentNote>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetAgentNote(note), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Publish or clear a live window-level "Needs you in this app" attention outline.
+pub fn publish_live_window_attention(attention: Option<surfaces::WindowAttention>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetWindowAttention(attention), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live active LLM model / client label displayed in the Quick Panel header
+/// (replacing "No model bound").
+pub fn set_live_hud_model(model: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::SetActiveRoute(model), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Ensure the live native macOS Control HUD pill is mapped and visible (no-op in headless/test mode).
+pub fn ensure_live_hud_visible() {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::EnsureVisible, Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's status text (e.g. "Armed / Idle · Last: click · 4s ago")
+/// and ensure the HUD is mapped and visible.
+pub fn set_live_hud_status(status: Option<String>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetStatusOverride(status.map(Arc::from)),
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's status text, active/ready visual state,
+/// and optional `(current, total)` circular task progress ring
+/// (`active == true` renders Emerald `Running` + Stop; `active == false` renders muted `Ready` without Stop).
+pub fn set_live_hud_activity(active: bool, status: Option<String>, progress: Option<(u16, u16)>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetLiveStatus {
+                active,
+                status: status.map(Arc::from),
+                progress,
+            },
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Update the live native Control HUD pill's paused/amber visual state, status text,
+/// and optional `(current, total)` circular task progress ring
+/// (e.g. amber "Paused · You have control" on physical takeover, restoring emerald on resume).
+pub fn set_live_hud_paused(paused: bool, status: Option<String>, progress: Option<(u16, u16)>) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((
+            Command::SetLivePaused {
+                paused,
+                status: status.map(Arc::from),
+                progress,
+            },
+            Box::new(|_| {}),
+        ));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Forward a live visual cue (`Target`, `Pointer`, `Click`, `Drag`, `ActionFinished`) directly
+/// into the running `NativeOverlay` (used by `hud-session` to render click highlights, ripples,
+/// and pointer trails for MCP/CLI clients).
+pub fn emit_live_hud_cue(kind: HudCueKind) {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::EmitLiveCue(kind), Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+/// Dismiss/unmap the live native Control HUD (used when Stop/Revoke ends a persistent session).
+pub fn dismiss_live_hud() {
+    if let Ok(guard) = LIVE_OVERLAY.lock()
+        && let Some((weak_tx, wake)) = guard.as_ref()
+        && let Some(tx) = weak_tx.upgrade()
+    {
+        let _ = tx.send((Command::DismissLiveHud, Box::new(|_| {})));
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
 type Request = (Command, Reply);
 
 #[derive(Clone, Default)]
@@ -363,6 +530,9 @@ impl NativeOverlay {
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
         let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
+        if let Ok(mut slot) = LIVE_OVERLAY.lock() {
+            *slot = Some((Arc::downgrade(&tx), waker.clone()));
+        }
         Ok(Self {
             requests: Some(tx),
             shared,
@@ -582,6 +752,14 @@ struct Hud<S> {
     canvas: Option<Canvas>,
     passive: Option<Pixmap>,
     canvas_presentation: HudPresentation,
+    live_agent_note: Option<surfaces::AgentNote>,
+    live_window_attention: Option<surfaces::WindowAttention>,
+    live_status_override: Option<Arc<str>>,
+    live_progress: Option<(u16, u16)>,
+    canvas_agent_note: Option<surfaces::AgentNote>,
+    canvas_window_attention: Option<surfaces::WindowAttention>,
+    canvas_pause_annotate: surfaces::PauseAnnotateSession,
+    canvas_active_border: Option<bool>,
     replay_visible: bool,
     pill: Option<Pixmap>,
     next_frame: Instant,
@@ -663,6 +841,14 @@ impl<S: Surfaces> Hud<S> {
             canvas: None,
             passive: None,
             canvas_presentation: HudPresentation::None,
+            live_agent_note: None,
+            live_window_attention: None,
+            live_status_override: None,
+            live_progress: None,
+            canvas_agent_note: None,
+            canvas_window_attention: None,
+            canvas_pause_annotate: surfaces::PauseAnnotateSession::default(),
+            canvas_active_border: None,
             replay_visible: false,
             pill: None,
             next_frame: Instant::now(),
@@ -875,7 +1061,10 @@ impl<S: Surfaces> Hud<S> {
                 self.chrome.tray = v;
                 self.relayout()
             }
-            Command::Panel(v) => {
+            Command::Panel(mut v) => {
+                if v.active_route.is_none() && self.chrome.model.active_route.is_some() {
+                    v.active_route = self.chrome.model.active_route.clone();
+                }
                 let mute_changed = self.chrome.model.settings.muted != v.settings.muted;
                 if self.chrome.model == *v {
                     return Ok(());
@@ -1025,6 +1214,152 @@ impl<S: Surfaces> Hud<S> {
             Command::ForceHide => {
                 self.record_strategy(CaptureStrategy::Hide);
                 self.hide()
+            }
+            Command::SetAgentNote(note) => {
+                self.live_agent_note = note;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::SetWindowAttention(attention) => {
+                self.live_window_attention = attention;
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::SetActiveRoute(route) => {
+                let normalized = route
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if self.chrome.model.active_route == normalized {
+                    return Ok(());
+                }
+                self.chrome.model.active_route = normalized;
+                self.chrome.panel_gen = self.chrome.panel_gen.wrapping_add(1);
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
+            }
+            Command::SetStatusOverride(status) => {
+                self.live_status_override = status;
+                self.live_progress = None;
+                let mut scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                scene.pill = PillState::Ready;
+                self.present(scene, false)
+            }
+            Command::SetLiveStatus {
+                active,
+                status,
+                progress,
+            } => {
+                self.live_status_override = status;
+                self.live_progress = progress.filter(|(_, total)| *total > 0);
+                let mut scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                scene.pill = if active {
+                    PillState::Running
+                } else {
+                    PillState::Ready
+                };
+                let next_state = if active {
+                    Some(crate::control::SessionState::Running)
+                } else {
+                    Some(crate::control::SessionState::Ready)
+                };
+                if self.chrome.model.session_state != next_state {
+                    self.chrome.model.session_state = next_state;
+                    self.chrome.invalidate();
+                }
+                self.present(scene, false)
+            }
+            Command::SetLivePaused {
+                paused,
+                status,
+                progress,
+            } => {
+                self.live_status_override = status;
+                self.live_progress = progress.filter(|(_, total)| *total > 0);
+                let mut scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                scene.pill = if paused {
+                    PillState::Paused
+                } else {
+                    PillState::Ready
+                };
+                let next_state = if paused {
+                    Some(crate::control::SessionState::Paused)
+                } else {
+                    Some(crate::control::SessionState::Ready)
+                };
+                if self.chrome.model.session_state != next_state {
+                    self.chrome.model.session_state = next_state;
+                    self.chrome.invalidate();
+                }
+                self.present(scene, false)
+            }
+            Command::EmitLiveCue(kind) => {
+                if self.scene.is_none() {
+                    let scene = self.ready_scene()?;
+                    self.present(scene, false)?;
+                }
+                let now = Instant::now();
+                self.live = true;
+                self.retired = false;
+                let is_pointer = matches!(kind, HudCueKind::Pointer { .. });
+                if let HudCueKind::Pointer { at } = kind {
+                    self.shared.trail.lock().unwrap().push_live(at, now);
+                } else {
+                    self.animation.accept(
+                        &PillState::Running,
+                        HudCue {
+                            generation_id: self.context.generation_id,
+                            seq: 0,
+                            at: now,
+                            kind,
+                        },
+                        self.windows.supports_partial_canvas_updates(),
+                    );
+                }
+                // Coalesce high-frequency pointer glide samples onto the 60fps FRAME cadence
+                // so rapid IPC bursts never stall the AppKit main thread with redundant draws;
+                // immediate events (Click/Target/Drag) paint right away.
+                if !is_pointer || now >= self.next_frame {
+                    self.next_frame = now + FRAME;
+                    if self.hidden == 0 {
+                        self.paint(now, false, false)?;
+                        self.set_mapped(true)?;
+                    }
+                }
+                Ok(())
+            }
+            Command::DismissLiveHud => {
+                self.chrome.close();
+                self.live_status_override = None;
+                self.live_progress = None;
+                self.live_agent_note = None;
+                self.live_window_attention = None;
+                self.scene = None;
+                self.set_mapped(false)
+            }
+            Command::EnsureVisible => {
+                let scene = match self.scene.clone() {
+                    Some(scene) => scene,
+                    None => self.ready_scene()?,
+                };
+                self.present(scene, false)
             }
             Command::ForceRestore => self.restore(),
         }
@@ -1309,8 +1644,10 @@ impl<S: Surfaces> Hud<S> {
             PillState::Running => self.context.notice,
             _ => None,
         };
+        let status_override = self.live_status_override.as_deref();
+        let progress = self.live_progress;
         let mut layout = |notice| {
-            PillLayout::layout(
+            let mut l = PillLayout::layout_with_status(
                 scene,
                 dock,
                 options.clone(),
@@ -1318,7 +1655,10 @@ impl<S: Surfaces> Hud<S> {
                 &mut self.renderer.fonts,
                 self.windows.supports_confirmation(),
                 notice,
-            )
+                status_override,
+            );
+            l.progress = progress;
+            l
         };
         let face = layout(notice);
         // A long explanation must not cost the operator the Resume target.
@@ -1395,10 +1735,28 @@ impl<S: Surfaces> Hud<S> {
             && !matches!(scene.pill, PillState::Reviewing(_) | PillState::Terminated)
             && self.context.presentation == HudPresentation::None
             && !self.windows.clean_recording();
+        let active_border = (self.live_status_override.is_some()
+            && !self.context.pause_annotate.is_active())
+        .then_some(&scene.pill)
+        .and_then(|pill| match pill {
+            PillState::Running => Some(false),
+            PillState::Paused => Some(true),
+            _ => None,
+        });
         let full = self.canvas.is_none()
             || self.passive.is_some() != share
             || workspace != self.workspace
             || self.canvas_presentation != self.context.presentation
+            || self.canvas_agent_note
+                != self
+                    .context
+                    .agent_note
+                    .as_ref()
+                    .or(self.live_agent_note.as_ref())
+                    .cloned()
+            || self.canvas_pause_annotate != self.context.pause_annotate
+            || self.canvas_window_attention != self.live_window_attention
+            || self.canvas_active_border != active_border
             || self
                 .layout
                 .as_ref()
@@ -1412,12 +1770,47 @@ impl<S: Surfaces> Hud<S> {
             });
         if full {
             self.replay_visible = false;
-            let pixels = self.renderer.annotations(
+            let mut pixels = self.renderer.annotations(
                 &scene,
                 workspace,
                 &self.context.presentation,
                 layout.scale,
             )?;
+            if let Some(paused) = active_border {
+                self.renderer
+                    .render_active_control_border(&mut pixels, workspace, layout.scale, paused);
+            }
+            if let Some(attention) = &self.live_window_attention {
+                self.renderer
+                    .render_window_attention(&mut pixels, attention, workspace, layout.scale);
+            }
+            if self.context.pause_annotate.is_active() {
+                self.renderer.render_pause_annotate(
+                    &mut pixels,
+                    &self.context.pause_annotate,
+                    workspace,
+                    layout.scale,
+                );
+            }
+            let effective_note = self
+                .context
+                .agent_note
+                .as_ref()
+                .or(self.live_agent_note.as_ref())
+                .cloned();
+            if let Some(note) = &effective_note {
+                // Keep the note card clear of annotation label pills already on the canvas.
+                let label_rects =
+                    self.renderer
+                        .annotation_label_rects(&scene, workspace, layout.scale);
+                self.renderer.render_agent_note(
+                    &mut pixels,
+                    note,
+                    workspace,
+                    layout.scale,
+                    &label_rects,
+                );
+            }
             // Split only the model's static marks, before any trusted or transient paint.
             let (base, passive) = if share {
                 (render::raster(workspace)?, Some(pixels))
@@ -1427,6 +1820,10 @@ impl<S: Surfaces> Hud<S> {
             self.passive = passive;
             self.canvas = Some(Canvas::new(base));
             self.canvas_presentation = self.context.presentation.clone();
+            self.canvas_agent_note = effective_note;
+            self.canvas_window_attention = self.live_window_attention.clone();
+            self.canvas_pause_annotate = self.context.pause_annotate.clone();
+            self.canvas_active_border = active_border;
         }
         if authoritative {
             self.desired_editing = scene.pill == PillState::Editing;
@@ -2014,6 +2411,11 @@ impl<S: Surfaces> Hud<S> {
                     }
                 }
                 UiInput::CancelDrag => self.chrome.cancel_drag(),
+                UiInput::Escape if self.chrome.open || self.chrome.dragging() => {
+                    self.chrome.cancel_drag();
+                    self.chrome.close();
+                    repaint = true;
+                }
                 _ if !active => {}
                 UiInput::PanelClick(x, y) if self.last_panel_gen == Some(panel_gen) => {
                     if let Some(action) = self.chrome.panel_click(x, y) {

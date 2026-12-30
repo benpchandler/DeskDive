@@ -502,6 +502,13 @@ impl Work {
                             a.mark(id, Partial);
                         }
                     }
+                    Some(Ok(Err(DesktopError::PinDenied(_)))) => {
+                        failed = true;
+                        a.refuse(RefusalCode::PinDenied);
+                        if desktop.held_inputs().is_some_and(|h| !h.clear()) {
+                            a.mark(id, Partial);
+                        }
+                    }
                     other => {
                         failed = true;
                         if other.is_none() {

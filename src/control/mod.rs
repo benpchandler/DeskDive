@@ -20,6 +20,7 @@ mod lineage;
 mod motion;
 mod native;
 mod owner;
+pub mod pin;
 pub mod policy;
 pub mod validation;
 mod work;
@@ -28,7 +29,7 @@ pub use crate::models::ExchangeRef;
 pub use crate::surface::{
     SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture, SurfaceKind,
 };
-pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
+pub use block::{ActionBlock, ActionBlockStep, BlockOutcome, WaitCondition};
 pub use canvas::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
 pub use claim::{ClaimError, DesktopClaim};
 pub use gate::Effect;
@@ -91,6 +92,7 @@ pub enum UnknownTextFocus {
     #[default]
     Block,
     Confirm,
+    Allow,
 }
 
 /// Stamped at ingress, never deserialized from a tool call or IPC payload.
@@ -363,6 +365,10 @@ pub enum Action {
         target: Option<Target>,
     },
     Wait(Duration),
+    WaitUntil {
+        max: Duration,
+        until: WaitCondition,
+    },
     Stop,
     Circle {
         center: NormPoint,
@@ -393,6 +399,7 @@ impl std::fmt::Debug for Action {
             Self::Text { .. } => "Action::Text",
             Self::Inspect { .. } => "Action::Inspect",
             Self::Wait { .. } => "Action::Wait",
+            Self::WaitUntil { .. } => "Action::WaitUntil",
             Self::Stop { .. } => "Action::Stop",
             Self::Circle { .. } => "Action::Circle",
             Self::Box { .. } => "Action::Box",
@@ -798,6 +805,15 @@ pub struct ControlConfig {
     pub surface: crate::config::SurfaceSettings,
     pub screenshots: crate::config::ScreenshotSettings,
     pub interrupt_on_external_input: bool,
+    /// When true (standalone MCP servers that sit idle between tool calls),
+    /// physical Escape / double-Escape only interrupts active automation,
+    /// reviews, or an active takeover window — never an idle Ready session.
+    pub ignore_idle_escape: bool,
+    /// When set (standalone MCP), a non-Escape physical takeover yields immediately
+    /// and automatically resumes back to Ready once the user has been idle for this duration.
+    pub auto_resume_on_user_idle: Option<Duration>,
+    /// Brief UI repaint settle delay before capturing an inline post-action observation.
+    pub post_action_settle: Duration,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
@@ -857,6 +873,9 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             screenshots: Default::default(),
             memory: Default::default(),
             interrupt_on_external_input: settings.interrupt_on_external_input,
+            ignore_idle_escape: false,
+            auto_resume_on_user_idle: None,
+            post_action_settle: Duration::ZERO,
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,

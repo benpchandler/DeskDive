@@ -197,6 +197,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         }),
         recording: Default::default(),
         voice_device: Default::default(),
+        pin: None,
     };
     app.receive(&StatusCurrent, Ok(Status(status)))
 }

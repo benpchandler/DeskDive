@@ -452,6 +452,12 @@ impl Work {
                     a.mark(id, Partial);
                 }
             }
+            Err(ControlError::Desktop(DesktopError::PinDenied(_))) => {
+                a.refuse(RefusalCode::PinDenied);
+                if sent.load(std::sync::atomic::Ordering::Relaxed) {
+                    a.mark(id, Partial);
+                }
+            }
             Err(_) if sent.load(std::sync::atomic::Ordering::Relaxed) => a.mark(id, Partial),
             Err(_) => a.mark(id, Uncertain),
         }
@@ -821,6 +827,67 @@ impl Work {
                 .as_ref()
                 .map(|o| o.observation_id)
                 .unwrap_or_default();
+            return Ok(executed(
+                Receipt {
+                    observation_id,
+                    started_at,
+                    completed_at: Instant::now(),
+                },
+                None,
+            ));
+        }
+        if let Update::Ready(Action::WaitUntil { max, until: cond }) = update {
+            let started_at = Instant::now();
+            let deadline = started_at
+                .checked_add(max)
+                .ok_or_else(|| ControlError::InvalidRequest("Invalid wait_until".into()))?;
+            let current_fg = |desktop: &Arc<dyn DesktopBackend>, last: &Option<Observation>| {
+                desktop
+                    .live_foreground()
+                    .or_else(|| last.as_ref().and_then(|o| desktop.window_identity(o)))
+                    .map(|id| (id.id, id.process_id, id.app))
+            };
+            let initial_fg = current_fg(&self.desktop, &self.last);
+            let poll_step = Duration::from_millis(25);
+            loop {
+                let satisfied = match &cond {
+                    super::WaitCondition::FocusChanged => {
+                        let cur = current_fg(&self.desktop, &self.last);
+                        cur.is_some() && cur != initial_fg
+                    }
+                    super::WaitCondition::App(needle) => {
+                        let needle_lower = needle.trim().to_ascii_lowercase();
+                        current_fg(&self.desktop, &self.last)
+                            .and_then(|(_, _, app)| app)
+                            .is_some_and(|app| app.to_ascii_lowercase().contains(&needle_lower))
+                    }
+                    super::WaitCondition::Editable => {
+                        let ev = self.wait(self.desktop.text_entry_evidence()).await?;
+                        matches!(
+                            ev,
+                            crate::desktop::TextEntryEvidence::Clear
+                                | crate::desktop::TextEntryEvidence::Protected
+                        )
+                    }
+                };
+                if satisfied || Instant::now() >= deadline {
+                    break;
+                }
+                let next = (Instant::now() + poll_step).min(deadline);
+                self.wait(async {
+                    tokio::time::sleep_until(next).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+            }
+            let observation_id = self
+                .last
+                .as_ref()
+                .map(|o| o.observation_id)
+                .unwrap_or_default();
+            // WaitUntil waits for focus/app/input transitions; drop any pre-wait
+            // frame so the very next step re-anchors to the newly focused window.
+            self.last = None;
             return Ok(executed(
                 Receipt {
                     observation_id,

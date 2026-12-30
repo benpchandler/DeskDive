@@ -78,7 +78,7 @@ struct SessionProvider {
 #[cfg(windows)]
 const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(not(windows))]
-const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = crate::subprocess::STATELESS_TIMEOUT;
+const SEMANTIC_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(900);
 
 pub(crate) struct SemanticSource {
     pub client: ClientId,
@@ -95,9 +95,9 @@ impl SemanticSource {
                 self.access.topology_revision,
                 &self.access.excluded_apps,
                 SnapshotLimits {
-                    nodes: 256,
-                    depth: 16,
-                    string_bytes: 16 * 1024,
+                    nodes: 100,
+                    depth: 28,
+                    string_bytes: 8 * 1024,
                     timeout: SEMANTIC_SNAPSHOT_TIMEOUT,
                 },
             )
@@ -183,7 +183,10 @@ impl Observations {
             access,
             coordinator,
         };
-        let snapshot = source.snapshot().await.map_err(|_| unavailable())?;
+        let snapshot = source
+            .snapshot()
+            .await
+            .map_err(|err| HostError::Unavailable(format!("semantic_only unavailable: {err}")))?;
         control.publish_semantic(source, snapshot.clone()).await?;
         Ok(ExternalReply::Semantic(snapshot))
     }

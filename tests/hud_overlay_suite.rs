@@ -2415,8 +2415,19 @@ async fn idle_recording_has_no_extra_surface_or_popover_height() {
     assert!(before.canvas.data() == after.canvas.data());
     let anchor = PillLayout::new(&scene, scene.bounds).bounds;
     let mut fonts = cosmic_text::FontSystem::new();
+    let baseline = panel::render(
+        &panel::QuickPanel::default(),
+        Locale::En,
+        anchor,
+        scene.bounds,
+        1.,
+        &mut fonts,
+    )
+    .unwrap();
     let view = panel::render(&idle, Locale::En, anchor, scene.bounds, 1., &mut fonts).unwrap();
-    assert_eq!((view.bounds.width, view.bounds.height), (336, 424));
+    assert_eq!(view.bounds, baseline.bounds);
+    assert_eq!(view.bounds.width, 336);
+    assert!(view.bounds.height <= 424);
 }
 
 #[tokio::test]

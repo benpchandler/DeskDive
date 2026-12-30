@@ -26,6 +26,18 @@ fn main() {
         let input = "src/overlay/macos/input.m";
         println!("cargo:rerun-if-changed={input}");
         build.clone().file(input).compile("deskdive_input");
+        let stream = "src/desktop/macos/stream.m";
+        println!("cargo:rerun-if-changed={stream}");
+        build.clone().file(stream).compile("deskdive_stream");
+        let teleprompter = "src/overlay/macos/teleprompter.m";
+        println!("cargo:rerun-if-changed={teleprompter}");
+        build
+            .clone()
+            .file(teleprompter)
+            .compile("deskdive_teleprompter");
+        let bubbles = "src/overlay/macos/bubbles.m";
+        println!("cargo:rerun-if-changed={bubbles}");
+        build.clone().file(bubbles).compile("deskdive_bubbles");
         build.file(file).compile("deskdive_capture");
         for framework in [
             "AVFoundation",
@@ -34,6 +46,7 @@ fn main() {
             "CoreVideo",
             "AudioToolbox",
             "CoreGraphics",
+            "QuartzCore",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
