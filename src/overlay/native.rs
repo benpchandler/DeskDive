@@ -1061,7 +1061,10 @@ impl<S: Surfaces> Hud<S> {
                 self.chrome.tray = v;
                 self.relayout()
             }
-            Command::Panel(v) => {
+            Command::Panel(mut v) => {
+                if v.active_route.is_none() && self.chrome.model.active_route.is_some() {
+                    v.active_route = self.chrome.model.active_route.clone();
+                }
                 let mute_changed = self.chrome.model.settings.muted != v.settings.muted;
                 if self.chrome.model == *v {
                     return Ok(());
@@ -1269,6 +1272,15 @@ impl<S: Surfaces> Hud<S> {
                 } else {
                     PillState::Ready
                 };
+                let next_state = if active {
+                    Some(crate::control::SessionState::Running)
+                } else {
+                    Some(crate::control::SessionState::Ready)
+                };
+                if self.chrome.model.session_state != next_state {
+                    self.chrome.model.session_state = next_state;
+                    self.chrome.invalidate();
+                }
                 self.present(scene, false)
             }
             Command::SetLivePaused {
@@ -1287,6 +1299,15 @@ impl<S: Surfaces> Hud<S> {
                 } else {
                     PillState::Ready
                 };
+                let next_state = if paused {
+                    Some(crate::control::SessionState::Paused)
+                } else {
+                    Some(crate::control::SessionState::Ready)
+                };
+                if self.chrome.model.session_state != next_state {
+                    self.chrome.model.session_state = next_state;
+                    self.chrome.invalidate();
+                }
                 self.present(scene, false)
             }
             Command::EmitLiveCue(kind) => {
@@ -1325,6 +1346,7 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::DismissLiveHud => {
+                self.chrome.close();
                 self.live_status_override = None;
                 self.live_progress = None;
                 self.live_agent_note = None;

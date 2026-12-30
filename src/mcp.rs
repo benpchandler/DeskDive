@@ -504,10 +504,10 @@ impl<'a> Dispatcher<'a> {
         crate::hud_session::format_active_model(model.as_deref(), client.as_deref())
     }
 
-    fn publish_active_model(&self) -> Option<String> {
+    fn publish_active_model(&self, ensure_hud: bool) -> Option<String> {
         let label = self.active_model_label();
         if let Some(ref model_label) = label {
-            let sent = if let Some(sock) = self.hud_socket_path(true) {
+            let sent = if let Some(sock) = self.hud_socket_path(ensure_hud) {
                 #[cfg(unix)]
                 {
                     crate::hud_session::set_model_at(&sock, Some(model_label.clone())).is_ok()
@@ -520,7 +520,7 @@ impl<'a> Dispatcher<'a> {
             } else {
                 false
             };
-            if !sent {
+            if !sent && ensure_hud {
                 crate::overlay::set_live_hud_model(Some(model_label.clone()));
             }
         }
@@ -765,7 +765,9 @@ impl Dispatcher<'_> {
                         *self.reported_model.lock().unwrap() = Some(model);
                     }
                     if self.use_hud_session {
-                        let _ = self.publish_active_model();
+                        // Update an already-running hud-session without spawning a new one
+                        // on passive MCP initialize handshakes (prevents ghost auto-restarts after Quit).
+                        let _ = self.publish_active_model(false);
                     }
                 }
                 let version = params["protocolVersion"]
@@ -993,12 +995,12 @@ fn handle_mcp_hud_progress(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
     {
         *dispatcher.reported_model.lock().unwrap() = Some(model);
     }
-    let active_model = dispatcher.publish_active_model();
+    let active_model = dispatcher.publish_active_model(!req.done);
     let step = req
         .step
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let updated_resident = if let Some(sock) = dispatcher.hud_socket_path(true) {
+    let updated_resident = if let Some(sock) = dispatcher.hud_socket_path(!req.done) {
         #[cfg(unix)]
         {
             crate::hud_session::set_progress_at(&sock, step.clone(), progress, req.done).is_ok()
@@ -1768,7 +1770,7 @@ impl Dispatcher<'_> {
                 && crate::hud_session::ensure_running().is_some()
                 && crate::hud_session::notify_activity_default(true, Some(action.clone()))
                     .is_some();
-            let _ = self.publish_active_model();
+            let _ = self.publish_active_model(true);
             if resident_ready {
                 _hud_guard = Some(HudActivityGuard { action });
             } else {

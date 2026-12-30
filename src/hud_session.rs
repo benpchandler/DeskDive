@@ -811,9 +811,12 @@ mod unix_impl {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            if *revoke_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 biased;
-                _ = revoke_rx.changed(), if !*revoke_rx.borrow() => {
+                _ = revoke_rx.changed() => {
                     if *revoke_rx.borrow() {
                         break;
                     }
@@ -2127,6 +2130,130 @@ mod fallback_impl {
 #[cfg(not(unix))]
 pub use fallback_impl::*;
 
+/// Returns true when a Quick Panel action should cleanly stop and dismiss `hud-session`.
+pub fn panel_action_revokes_session(action: &crate::overlay::PanelAction) -> bool {
+    matches!(
+        action,
+        crate::overlay::PanelAction::Quit | crate::overlay::PanelAction::Stop
+    )
+}
+
+/// Apply one Quick Panel action against the live `hud-session` overlay and `QuickPanel` model.
+/// Returns `true` if `hud-session` should shut down (`Quit` / `Stop`).
+pub fn apply_hud_session_panel_action(
+    overlay: &dyn crate::overlay::Overlay,
+    panel: &mut crate::overlay::panel::QuickPanel,
+    socket_path: Option<&Path>,
+    action: crate::overlay::PanelAction,
+) -> bool {
+    use crate::control::SessionState;
+    use crate::overlay::PanelAction::*;
+    if panel_action_revokes_session(&action) {
+        return true;
+    }
+    match action {
+        TogglePanel => {
+            overlay.toggle_quick_panel();
+            return false;
+        }
+        SetMode(mode) => {
+            panel.settings.mode = mode;
+        }
+        SetPacing(pacing) => {
+            panel.settings.pacing = pacing;
+        }
+        SetLocale(locale) => {
+            panel.settings.locale = locale;
+            overlay.set_locale(locale);
+        }
+        SetHudStyle(style) => {
+            panel.settings.hud_style = style;
+            overlay.set_hud_style(style);
+        }
+        SetHudAnchor(anchor) => {
+            panel.settings.hud_anchor = anchor;
+            overlay.set_hud_anchor(anchor);
+        }
+        SelectSkin(skin) => {
+            panel.settings.skin = skin.clone();
+            overlay.set_skin(skin);
+        }
+        ToggleMute => {
+            panel.settings.muted = !panel.settings.muted;
+        }
+        Pause => {
+            panel.session_state = Some(SessionState::Paused);
+            #[cfg(unix)]
+            if let Some(sock) = socket_path {
+                let _ = set_paused_at(sock, true, Some("Paused · You have control".into()));
+            }
+        }
+        Resume => {
+            panel.session_state = Some(SessionState::Ready);
+            #[cfg(unix)]
+            if let Some(sock) = socket_path {
+                let _ = set_paused_at(sock, false, None);
+            }
+        }
+        ResetSession => {
+            panel.session_state = Some(SessionState::Ready);
+            #[cfg(unix)]
+            if let Some(sock) = socket_path {
+                let _ = set_paused_at(sock, false, None);
+                let _ = set_progress_at(sock, None, None, true);
+                let _ = dismiss_bubble_at(sock, None);
+                let _ = set_window_attention_at(sock, None);
+            }
+        }
+        OpenConsole | StartRecording | StopRecording | ShowAgentPermission
+        | ReplayHistory { .. } => {
+            return false;
+        }
+        Quit | Stop => return true,
+    }
+    overlay.set_quick_panel(panel.clone());
+    false
+}
+
+/// Watch both overlay events (`StopClicked`) and all Quick Panel actions (`Quit`, `Stop`,
+/// picker selections, `Pause`/`Resume`, `ToggleMute`, `ResetSession`, etc.), applying local
+/// state updates immediately and signaling `revoke_tx` on `Quit`/`Stop`.
+pub fn spawn_overlay_action_watcher(
+    overlay: Arc<dyn crate::overlay::Overlay>,
+    mut initial_panel: crate::overlay::panel::QuickPanel,
+    socket_path: Option<PathBuf>,
+    revoke_tx: tokio::sync::watch::Sender<bool>,
+) -> tokio::task::JoinHandle<()> {
+    use futures::StreamExt;
+    overlay.set_quick_panel(initial_panel.clone());
+    let mut events = overlay.events().fuse();
+    let mut panel_actions = overlay.panel_actions().fuse();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(item) = events.next() => {
+                    if matches!(item, Ok(crate::overlay::OverlayEvent::StopClicked)) {
+                        let _ = revoke_tx.send(true);
+                        break;
+                    }
+                }
+                Some(action) = panel_actions.next() => {
+                    if apply_hud_session_panel_action(
+                        overlay.as_ref(),
+                        &mut initial_panel,
+                        socket_path.as_deref(),
+                        action,
+                    ) {
+                        let _ = revoke_tx.send(true);
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2695,5 +2822,134 @@ mod tests {
         assert!(revoke_at(&sock).expect("revoke"));
         server.await.expect("server join").expect("server ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quick_panel_actions_update_live_state_and_quit_or_stop_revokes_hud_session() {
+        use crate::control::{ActionPacing, ExecutionMode, SessionState};
+        use crate::i18n::Locale;
+        use crate::overlay::panel::QuickPanel;
+        use crate::overlay::{Overlay, OverlayError, OverlayEvent, PanelAction, PresentationSlot, Scene};
+        use tokio::sync::mpsc;
+
+        struct TestPanelOverlay {
+            slot: PresentationSlot,
+            panel_rx: StdMutex<Option<mpsc::UnboundedReceiver<PanelAction>>>,
+            panels: StdMutex<Vec<QuickPanel>>,
+            locales: StdMutex<Vec<Locale>>,
+        }
+
+        impl Overlay for TestPanelOverlay {
+            fn presentation_slot(&self) -> &PresentationSlot {
+                &self.slot
+            }
+            fn set_quick_panel(&self, panel: QuickPanel) {
+                self.panels.lock().unwrap().push(panel);
+            }
+            fn set_locale(&self, locale: Locale) {
+                self.locales.lock().unwrap().push(locale);
+            }
+            fn panel_actions(&self) -> futures::stream::BoxStream<'static, PanelAction> {
+                let rx = self.panel_rx.lock().unwrap().take().expect("single subscriber");
+                Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                }))
+            }
+            fn present(&self, _: Scene) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn events(
+                &self,
+            ) -> futures::stream::BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+                Box::pin(futures::stream::pending())
+            }
+            fn hide_for_capture(&self) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn restore_after_capture(
+                &self,
+            ) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        for exit_action in [PanelAction::Quit, PanelAction::Stop] {
+            let (dir, sock) = temp_sock("panel-actions");
+            let host = Arc::new(FakeHudHost::new());
+            let (panel_tx, panel_rx) = mpsc::unbounded_channel();
+            let overlay = Arc::new(TestPanelOverlay {
+                slot: PresentationSlot::default(),
+                panel_rx: StdMutex::new(Some(panel_rx)),
+                panels: StdMutex::new(Vec::new()),
+                locales: StdMutex::new(Vec::new()),
+            });
+            let (revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
+            let watcher = spawn_overlay_action_watcher(
+                overlay.clone(),
+                QuickPanel::default(),
+                Some(sock.clone()),
+                revoke_tx,
+            );
+            let server = tokio::spawn(serve_on_socket(sock.clone(), host.clone(), revoke_rx));
+
+            for _ in 0..40 {
+                if ping_at(&sock).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+
+            // Picker choices & toggles update QuickPanel state live without quitting hud-session.
+            panel_tx.send(PanelAction::SetMode(ExecutionMode::Guide)).unwrap();
+            panel_tx.send(PanelAction::SetPacing(ActionPacing::Fast)).unwrap();
+            panel_tx.send(PanelAction::SetLocale(Locale::Es)).unwrap();
+            panel_tx.send(PanelAction::ToggleMute).unwrap();
+            panel_tx.send(PanelAction::Pause).unwrap();
+            panel_tx.send(PanelAction::Resume).unwrap();
+
+            for _ in 0..40 {
+                if overlay
+                    .panels
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|p| {
+                        p.settings.mode == ExecutionMode::Guide
+                            && p.settings.pacing == ActionPacing::Fast
+                            && p.settings.locale == Locale::Es
+                            && p.settings.muted
+                            && p.session_state == Some(SessionState::Ready)
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            {
+                let panels = overlay.panels.lock().unwrap();
+                let last = panels.last().expect("updated panel");
+                assert_eq!(last.settings.mode, ExecutionMode::Guide);
+                assert_eq!(last.settings.pacing, ActionPacing::Fast);
+                assert_eq!(last.settings.locale, Locale::Es);
+                assert!(last.settings.muted);
+                assert!(panels.iter().any(|p| p.session_state == Some(SessionState::Paused)));
+                assert_eq!(last.session_state, Some(SessionState::Ready));
+                assert_eq!(overlay.locales.lock().unwrap().as_slice(), &[Locale::Es]);
+            }
+            assert!(ping_at(&sock).is_ok(), "settings actions must not stop hud-session");
+
+            // Quit and Stop cleanly shut down hud-session and remove the socket.
+            panel_tx.send(exit_action).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("hud-session should exit promptly on panel Quit/Stop")
+                .expect("server join")
+                .expect("server ok");
+            watcher.abort();
+            assert!(host.dismissed.load(Ordering::SeqCst));
+            assert!(host.stream_stopped.load(Ordering::SeqCst));
+            assert!(!sock.exists(), "socket must be removed on Quit/Stop");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

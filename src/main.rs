@@ -1267,7 +1267,6 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
             HudSessionCommand::Run => {
                 #[cfg(unix)]
                 {
-                    use futures::StreamExt;
                     deskdive::control::pin::resolve_and_install_at_launch(
                         &cli.allow_pids,
                         &cli.allow_apps,
@@ -1277,18 +1276,22 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                         .map(|(_, app)| app)
                         .unwrap_or_default();
                     let hud = cli.hud_options(&app);
+                    let mut initial_panel = deskdive::overlay::panel::QuickPanel::default();
+                    initial_panel.settings.mode = app.control.execution_mode;
+                    initial_panel.settings.pacing = app.control.pacing;
+                    initial_panel.settings.locale = hud.locale;
+                    initial_panel.settings.hud_style = hud.style;
+                    initial_panel.settings.hud_anchor = hud.anchor;
+                    initial_panel.settings.skin = hud.skin.clone();
                     let overlay = overlay::platform_overlay_with_options(hud)?;
+                    let socket_path = deskdive::hud_session::default_socket_path()?;
                     let (revoke_tx, revoke_rx) = tokio::sync::watch::channel(false);
-                    let mut events = overlay.events();
-                    let stop_tx = revoke_tx.clone();
-                    let event_task = tokio::spawn(async move {
-                        while let Some(item) = events.next().await {
-                            if matches!(item, Ok(deskdive::overlay::OverlayEvent::StopClicked)) {
-                                let _ = stop_tx.send(true);
-                                break;
-                            }
-                        }
-                    });
+                    let event_task = deskdive::hud_session::spawn_overlay_action_watcher(
+                        overlay.clone(),
+                        initial_panel,
+                        Some(socket_path.clone()),
+                        revoke_tx.clone(),
+                    );
                     let sig_tx = revoke_tx.clone();
                     let sig_task = tokio::spawn(async move {
                         let mut sigterm = tokio::signal::unix::signal(
@@ -1307,7 +1310,6 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                         }
                         let _ = sig_tx.send(true);
                     });
-                    let socket_path = deskdive::hud_session::default_socket_path()?;
                     let host = Arc::new(deskdive::hud_session::NativeHudSessionHost);
                     let res =
                         deskdive::hud_session::serve_on_socket(socket_path, host, revoke_rx).await;
