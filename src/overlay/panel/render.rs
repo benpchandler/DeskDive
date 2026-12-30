@@ -17,10 +17,11 @@ use crate::{
 };
 
 const INK: Color = Color::rgb(244, 241, 234);
-const SECONDARY: Color = Color::rgb(194, 191, 184);
+const SECONDARY: Color = Color::rgb(174, 180, 192);
+const EMERALD: Color = Color::rgb(16, 185, 129);
 const VERMILION: Color = Color::rgb(217, 78, 40);
-const ACTION_INK: Color = Color::rgb(255, 182, 156);
-const PAUSE: Color = Color::rgb(255, 211, 148);
+const ACTION_INK: Color = Color::rgb(255, 168, 142);
+const PAUSE: Color = Color::rgb(245, 158, 11);
 
 impl WatchStatus {
     pub(crate) fn ui_state(&self) -> Option<MsgKey> {
@@ -112,9 +113,9 @@ struct Label {
 impl Label {
     fn shape(fonts: &mut FontSystem, text: &str, kind: Type, max: f32, s: f32) -> Self {
         let (size, line, weight) = match kind {
-            Type::Body => (14., 20., Weight::NORMAL),
-            Type::Value => (14., 20., Weight::SEMIBOLD),
-            Type::Hint | Type::Route => (13., 18., Weight::MEDIUM),
+            Type::Body => (13.5, 19., Weight::NORMAL),
+            Type::Value => (13.5, 19., Weight::SEMIBOLD),
+            Type::Hint | Type::Route => (12.5, 17., Weight::MEDIUM),
         };
         let mut buffer = Buffer::new_empty(Metrics::new(size * s, line * s));
         buffer.set_size(Some((max * s).floor().max(1.)), None);
@@ -146,12 +147,24 @@ enum Symbol {
     Check,
     Forward,
     Back,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetStyle {
+    Row,
+    Button,
+    Primary,
+    Danger,
+    CloseChip,
 }
 
 enum Content {
-    Target(PanelTarget, bool),
+    Target(PanelTarget, bool, TargetStyle),
     Text(Box<Buffer>, Color),
     Icon(Symbol),
+    Toggle { on: bool, accent: Color },
+    BadgeBg,
     Divider,
 }
 
@@ -228,39 +241,65 @@ impl Sheet<'_> {
         self.add([left, center - 8., 16., 16.], Content::Icon(icon));
     }
 
+    fn close_button(&mut self, top: f32) -> f32 {
+        let size = 26.;
+        let x = self.width - 16. - size;
+        self.add(
+            [x, top, size, size],
+            Content::Target(PanelTarget::Close, false, TargetStyle::CloseChip),
+        );
+        self.icon(Symbol::Close, x + (size - 16.) / 2., top + size / 2.);
+        x
+    }
+
     fn header(&mut self, panel: &QuickPanel) {
-        let right = self.width - 16.;
-        let jobs = self.label(&panel.jobs(), Type::Hint, (right - 48.) * 0.5);
-        let x = right - jobs.width;
-        let gap = if panel.permission_pending { 24. } else { 12. };
-        let status = self.label(panel.status_label(), Type::Value, x - 38. - gap);
-        let height = status.height.max(jobs.height);
+        let close_x = self.close_button(12.);
+        let mut right_edge = close_x - 8.;
+
+        // Hide "ACP 0" clutter when idle with zero active jobs; surface a crisp pill
+        // only when jobs are active or a permission prompt is pending.
+        let show_jobs = panel.active_jobs > 0 || panel.permission_pending;
+        let jobs = show_jobs.then(|| self.label(&panel.jobs(), Type::Hint, (right_edge - 48.) * 0.45));
+        let jobs_box_w = jobs.as_ref().map_or(0., |j| j.width + 14.);
+        let jobs_x = right_edge - jobs_box_w;
+        if show_jobs {
+            right_edge = jobs_x - if panel.permission_pending { 22. } else { 8. };
+        }
+
+        let status = self.label(panel.status_label(), Type::Value, (right_edge - 36.).max(40.));
+        let height = status.height.max(jobs.as_ref().map_or(0., |j| j.height));
         let center = 14. + height / 2.;
         self.icon(Symbol::Status(panel.state()), 16., center);
-        self.text(status, 38., 14., INK);
-        if panel.permission_pending {
-            self.icon(Symbol::Pending, x - 18., center);
+        self.text(status, 36., 14., INK);
+
+        if let Some(jobs) = jobs {
+            if panel.permission_pending {
+                self.icon(Symbol::Pending, jobs_x - 18., center);
+            }
+            let badge_h = 20.;
+            let badge_y = center - badge_h / 2.;
+            self.add([jobs_x, badge_y, jobs_box_w, badge_h], Content::BadgeBg);
+            self.text(jobs, jobs_x + 7., center - 8.5, SECONDARY);
         }
-        let top = center - jobs.height / 2.;
-        self.text(jobs, x, top, SECONDARY);
-        self.y = 18. + height;
-        let mut room = right - 38.;
+
+        // Keep model/client route and optional watch state inside y <= 64pt.
+        self.y = (17. + height).min(38.);
+        let mut room = self.width - 16. - 36.;
         if let Some(key) = panel.watch.ui_state() {
-            // Share the existing route baseline, keeping both runs single-line.
             let state = self.locale.text(key);
             let full = format!("{} · {state}", self.locale.text(MsgKey::WatchRow));
-            let max = room * 0.7;
+            let max = room * 0.65;
             let mut watch = self.label(&full, Type::Hint, room);
-            if watch.width > max || watch.height > 20. {
+            if watch.width > max || watch.height > 19. {
                 watch = self.label(state, Type::Route, max);
             }
-            room -= watch.width + 12.;
-            self.text(watch, 38. + room + 12., self.y, SECONDARY);
+            room -= watch.width + 10.;
+            self.text(watch, 36. + room + 10., self.y, SECONDARY);
         }
         let route = self.label(panel.route(), Type::Route, room);
         let bottom = self.y + route.height;
-        self.text(route, 38., self.y, SECONDARY);
-        self.y = bottom + 8.;
+        self.text(route, 36., self.y, SECONDARY);
+        self.y = (bottom + 9.).min(64.);
     }
 
     fn immediate(&mut self, panel: &QuickPanel, labels: [Label; 3]) {
@@ -268,18 +307,19 @@ impl Sheet<'_> {
         let required = labels.each_ref().map(|l| l.width + 32.);
         let spare = room - required.iter().sum::<f32>();
         let even = required.iter().all(|w| *w <= room / 3.);
-        let mut height = 40_f32;
+        let mut height = 36_f32;
         let mut left = 16.;
         for (mut label, (key, icon, action)) in labels.into_iter().zip(strip(panel)) {
             let stop = action == PanelAction::Stop;
+            let resume = action == PanelAction::Resume;
             let width = if even {
                 room / 3.
             } else if spare >= 0. {
                 label.width + 32. + spare / 3.
             } else if stop {
                 left = 16.;
-                self.y += height + 4.;
-                height = 40.;
+                self.y += height + 6.;
+                height = 36.;
                 self.width - 32.
             } else {
                 (self.width - 40.) / 2.
@@ -288,23 +328,29 @@ impl Sheet<'_> {
                 label = self.label(self.locale.text(key), Type::Value, width - 24.);
             }
             height = height.max(label.height + 12.);
+            let style = if resume {
+                TargetStyle::Primary
+            } else if stop {
+                TargetStyle::Danger
+            } else {
+                TargetStyle::Button
+            };
             self.add(
                 [left, self.y, width, height],
-                Content::Target(PanelTarget::Action(action), false),
+                Content::Target(PanelTarget::Action(action), false, style),
             );
             let x = left + (width - label.width - 20.) / 2.;
             self.icon(icon, x, self.y + height / 2.);
             let top = self.y + (height - label.height) / 2.;
-            self.text(label, x + 20., top, if stop { ACTION_INK } else { INK });
+            let ink = if stop { ACTION_INK } else { INK };
+            self.text(label, x + 20., top, ink);
             left += width + 8.;
         }
-        self.y += height;
+        self.y += height + 4.;
     }
 
     fn divider(&mut self) {
-        // Reuse 12 LU of padding per group for the 36 LU recording row.
-        // Keep every hit at full height and the nominal sheet at 336 × 424.
-        self.add([24., self.y + 2., self.right - 32., 1.], Content::Divider);
+        self.add([16., self.y + 2., self.right - 16., 1.], Content::Divider);
         self.y += 4.;
     }
 
@@ -316,6 +362,30 @@ impl Sheet<'_> {
         selected: bool,
         detail: Option<&str>,
     ) {
+        self.row_inner(title, value, target, selected, detail, None);
+    }
+
+    fn toggle_row(
+        &mut self,
+        title: &str,
+        value: Option<&str>,
+        target: Option<PanelTarget>,
+        on: bool,
+        accent: Color,
+        detail: Option<&str>,
+    ) {
+        self.row_inner(title, value, target, false, detail, Some((on, accent)));
+    }
+
+    fn row_inner(
+        &mut self,
+        title: &str,
+        value: Option<&str>,
+        target: Option<PanelTarget>,
+        selected: bool,
+        detail: Option<&str>,
+        toggle: Option<(bool, Color)>,
+    ) {
         let back = target == Some(PanelTarget::Back);
         let disclosure = matches!(
             target,
@@ -323,15 +393,28 @@ impl Sheet<'_> {
                 PanelTarget::Mode | PanelTarget::Pacing | PanelTarget::Language | PanelTarget::Skin
             )
         );
-        let x = if back { 44. } else { 24. };
-        let right = self.right - if selected || disclosure { 24. } else { 8. };
-        let room = right - x;
+        let x = if back { 40. } else { 24. };
+        let toggle_w = if toggle.is_some() { 34. } else { 0. };
+        let right = self.right
+            - if toggle.is_some() {
+                toggle_w + 10.
+            } else if selected || disclosure {
+                24.
+            } else {
+                8.
+            };
+        let room = (right - x).max(40.);
         let title_label = self.label(title, Type::Body, room);
-        let value = value.map(|s| self.label(s, Type::Value, room));
+        let value_kind = if target.is_some() {
+            Type::Value
+        } else {
+            Type::Hint
+        };
+        let value = value.map(|s| self.label(s, value_kind, room));
         let stack = value.as_ref().is_some_and(|v| {
-            title_label.height > 21.
-                || v.height > 21.
-                || measure_width(self.fonts, title, 14. * self.s).ceil() / self.s + 12. + v.width
+            title_label.height > 20.
+                || v.height > 20.
+                || measure_width(self.fonts, title, 13.5 * self.s).ceil() / self.s + 12. + v.width
                     > room
         });
         let mut height = title_label.height;
@@ -354,10 +437,17 @@ impl Sheet<'_> {
         if let Some(target) = target {
             self.add(
                 [16., self.y, self.right - 16., h],
-                Content::Target(target, selected),
+                Content::Target(target, selected, TargetStyle::Row),
             );
         }
-        if selected || disclosure {
+        if let Some((on, accent)) = toggle {
+            let sw = 30.;
+            let sh = 17.;
+            self.add(
+                [self.right - 8. - sw, center - sh / 2., sw, sh],
+                Content::Toggle { on, accent },
+            );
+        } else if selected || disclosure {
             self.icon(
                 if selected {
                     Symbol::Check
@@ -369,12 +459,13 @@ impl Sheet<'_> {
             );
         }
         if back {
-            self.icon(Symbol::Back, 22., center);
+            self.icon(Symbol::Back, 20., center);
         }
         if let Some(value) = value {
             let left = right - value.width;
             let y = if stack { top + title_label.height } else { top };
-            self.text(value, left, y, ink);
+            let val_ink = if toggle.is_some() { SECONDARY } else { ink };
+            self.text(value, left, y, val_ink);
         }
         self.text(title_label, x, top, ink);
         if let Some(detail) = detail {
@@ -384,29 +475,41 @@ impl Sheet<'_> {
     }
 
     fn footer(&mut self) {
+        self.y += 4.;
         let quit = self.label(
             self.locale.text(MsgKey::PanelQuit),
             Type::Value,
-            self.right * 0.4,
+            self.right * 0.35,
         );
-        let quit_left = self.right - quit.width - 16.;
+        let quit_w = quit.width + 24.;
+        let quit_left = self.right - quit_w;
         let console = self.label(
             self.locale.text(MsgKey::PanelOpenConsole),
             Type::Value,
-            quit_left - 44.,
+            (quit_left - 44.).max(80.),
         );
-        let h = (console.height.max(quit.height) + 12.).max(40.);
-        for (label, x, action) in [
-            (console, 16., PanelAction::OpenConsole),
-            (quit, quit_left, PanelAction::Quit),
-        ] {
-            self.add(
-                [x, self.y, label.width + 16., h],
-                Content::Target(PanelTarget::Action(action), false),
-            );
-            let top = self.y + (h - label.height) / 2.;
-            self.text(label, x + 8., top, INK);
-        }
+        let console_w = console.width + 24.;
+        let h = (console.height.max(quit.height) + 14.).max(36.);
+
+        self.add(
+            [16., self.y, console_w, h],
+            Content::Target(
+                PanelTarget::Action(PanelAction::OpenConsole),
+                false,
+                TargetStyle::Button,
+            ),
+        );
+        self.text(console, 28., self.y + (h - 19.) / 2., INK);
+
+        self.add(
+            [quit_left, self.y, quit_w, h],
+            Content::Target(
+                PanelTarget::Action(PanelAction::Quit),
+                false,
+                TargetStyle::Danger,
+            ),
+        );
+        self.text(quit, quit_left + 12., self.y + (h - 19.) / 2., ACTION_INK);
         self.y += h;
     }
 
@@ -438,21 +541,36 @@ impl Sheet<'_> {
             false,
             None,
         );
-        let replay = model.replay_action().map(Action);
-        let reason = if model.replay_busy() {
-            MsgKey::PanelReplayBusy
+        if model.last_trace.is_some() {
+            let replay = model.replay_action().map(Action);
+            let reason = replay.is_none().then(|| l.text(MsgKey::PanelReplayBusy));
+            self.row(l.text(MsgKey::BtnReplay), reason, replay, false, None);
+        }
+        let rec_target = model.recording_action().map(|(_, action)| Action(action));
+        let rec_active = model.recording.is_active();
+        let rec_value = if rec_active || model.recording.state == RecordingState::Unavailable {
+            Some(model.recording.ui_status(|key| l.text(key)))
         } else {
-            MsgKey::PanelNoTrace
+            None
         };
-        let reason = replay.is_none().then(|| l.text(reason));
-        self.row(l.text(MsgKey::BtnReplay), reason, replay, false, None);
-        self.row(
-            l.text(MsgKey::RecRow),
-            Some(&model.recording.ui_status(|key| l.text(key))),
-            model.recording_action().map(|(_, action)| Action(action)),
-            false,
-            model.recording.ui_notice().map(|key| l.text(key)),
-        );
+        if model.recording.state == RecordingState::Unavailable {
+            self.row(
+                l.text(MsgKey::RecRow),
+                rec_value.as_deref(),
+                rec_target,
+                false,
+                model.recording.ui_notice().map(|key| l.text(key)),
+            );
+        } else {
+            self.toggle_row(
+                l.text(MsgKey::RecRow),
+                rec_value.as_deref(),
+                rec_target,
+                rec_active,
+                VERMILION,
+                model.recording.ui_notice().map(|key| l.text(key)),
+            );
+        }
         self.divider();
         self.row(
             l.text(MsgKey::PanelLanguage),
@@ -478,18 +596,30 @@ impl Sheet<'_> {
                 None,
             );
         }
-        let (key, style) = if settings.hud_style == HudStyle::TrayOnly {
+        let tray_only = settings.hud_style == HudStyle::TrayOnly;
+        let (key, next_style) = if tray_only {
             (MsgKey::PanelShowHud, last_visible)
         } else {
             (MsgKey::PanelTrayOnly, HudStyle::TrayOnly)
         };
-        self.row(
-            l.text(key),
-            (style == HudStyle::TrayOnly).then(|| l.text(MsgKey::TuiOff)),
-            Some(Action(PanelAction::SetHudStyle(style))),
-            false,
-            None,
-        );
+        if tray_only {
+            self.row(
+                l.text(key),
+                None,
+                Some(Action(PanelAction::SetHudStyle(next_style))),
+                false,
+                None,
+            );
+        } else {
+            self.toggle_row(
+                l.text(key),
+                None,
+                Some(Action(PanelAction::SetHudStyle(next_style))),
+                false,
+                EMERALD,
+                None,
+            );
+        }
         self.row(
             l.text(MsgKey::PanelResetSession),
             None,
@@ -654,7 +784,10 @@ impl Popover {
             items: Vec::new(),
         };
         if self.picker.is_some() {
-            sheet.y = 12.;
+            sheet.y = 10.;
+            let saved_right = sheet.right;
+            let close_x = sheet.close_button(15.);
+            sheet.right = close_x - 8.;
             sheet.row(
                 locale.text(MsgKey::TuiBack),
                 None,
@@ -662,6 +795,8 @@ impl Popover {
                 false,
                 None,
             );
+            sheet.right = saved_right;
+            sheet.divider();
         } else {
             sheet.header(model);
             sheet.immediate(model, labels);
@@ -688,7 +823,7 @@ impl Popover {
                 }
                 sheet.main(model, style, self.last_visible);
             }
-            let height = px(sheet.y + 16.);
+            let height = px(sheet.y + 14.);
             bounds = position(style, anchor, host, width, height, s);
             if let Some((_, old_y, _)) = self.picker {
                 let bottom = host.y + host.height as i32;
@@ -706,7 +841,7 @@ impl Popover {
         }
         let pixels = Pixmap::new(width, bounds.height)
             .ok_or_else(|| OverlayError::Backend(format!("panel pixmap {bounds:?}")))?;
-        let radius_px = px(18.).min(width.min(bounds.height) / 2);
+        let radius_px = px(16.).min(width.min(bounds.height) / 2);
         let mut view = PanelView {
             pixels,
             bounds,
@@ -714,9 +849,10 @@ impl Popover {
             hits: Vec::new(),
             scroll: None,
         };
-        face(&mut view.pixels, radius_px, s, 245);
+        // High-opacity obsidian backdrop prevents background window text from bleeding through.
+        face(&mut view.pixels, radius_px, s, 252);
         let first = px(top).min(bounds.height);
-        let last = bounds.height.saturating_sub(px(16.)).max(first);
+        let last = bounds.height.saturating_sub(px(14.)).max(first);
         let visible = last - first;
         let content = px(sheet.y).saturating_sub(first);
         let max = content.saturating_sub(visible);
@@ -805,20 +941,119 @@ impl Painter<'_> {
                 continue;
             }
             match content {
-                Content::Target(target, selected) => {
+                Content::Target(target, selected, style) => {
                     let hit = Rect {
                         y: b.y.max(0) + top as i32,
                         height: (bottom - b.y.max(0)) as u32,
                         ..b
                     };
                     self.hits.push((hit, target.clone()));
-                    if let Some(path) = rounded(b, 9. * s) {
-                        if *selected {
-                            fill(pixels, &path, Color::rgb(53, 53, 57));
+                    let hovered = self.hovered == Some(target);
+                    let radius = match style {
+                        TargetStyle::CloseChip => (b.height.min(b.width) as f32) * 0.5,
+                        TargetStyle::Button | TargetStyle::Primary | TargetStyle::Danger => 9. * s,
+                        TargetStyle::Row => 8. * s,
+                    };
+                    if let Some(path) = rounded(b, radius) {
+                        match style {
+                            TargetStyle::Row => {
+                                if *selected {
+                                    fill(pixels, &path, Color::rgb(48, 52, 60));
+                                }
+                                if hovered {
+                                    fill(pixels, &path, Color::rgba(255, 255, 255, 18));
+                                }
+                            }
+                            TargetStyle::Button => {
+                                fill(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(255, 255, 255, if hovered { 32 } else { 16 }),
+                                );
+                                stroke(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(255, 255, 255, if hovered { 54 } else { 28 }),
+                                    1. * s,
+                                );
+                            }
+                            TargetStyle::Primary => {
+                                fill(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(16, 185, 129, if hovered { 70 } else { 44 }),
+                                );
+                                stroke(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(16, 185, 129, if hovered { 160 } else { 115 }),
+                                    1. * s,
+                                );
+                            }
+                            TargetStyle::Danger => {
+                                fill(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(217, 78, 40, if hovered { 58 } else { 32 }),
+                                );
+                                stroke(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(255, 150, 120, if hovered { 120 } else { 66 }),
+                                    1. * s,
+                                );
+                            }
+                            TargetStyle::CloseChip => {
+                                fill(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(255, 255, 255, if hovered { 44 } else { 20 }),
+                                );
+                                stroke(
+                                    pixels,
+                                    &path,
+                                    Color::rgba(255, 255, 255, if hovered { 74 } else { 34 }),
+                                    1. * s,
+                                );
+                            }
                         }
-                        if self.hovered == Some(target) {
-                            fill(pixels, &path, Color::rgba(244, 241, 234, 16));
-                        }
+                    }
+                }
+                Content::BadgeBg => {
+                    if let Some(path) = rounded(b, (b.height as f32) * 0.5) {
+                        fill(pixels, &path, Color::rgba(255, 255, 255, 18));
+                        stroke(pixels, &path, Color::rgba(255, 255, 255, 32), 1. * s);
+                    }
+                }
+                Content::Toggle { on, accent } => {
+                    let r = (b.height as f32) * 0.5;
+                    if let Some(track) = rounded(b, r) {
+                        let track_color = if *on {
+                            *accent
+                        } else {
+                            Color::rgba(255, 255, 255, 36)
+                        };
+                        fill(pixels, &track, track_color);
+                        stroke(pixels, &track, Color::rgba(255, 255, 255, 42), 0.9 * s);
+                    }
+                    let pad = (2.2 * s).max(1.0);
+                    let knob_r = (b.height as f32 * 0.5 - pad).max(2.0);
+                    let knob_cx = if *on {
+                        b.x as f32 + b.width as f32 - pad - knob_r
+                    } else {
+                        b.x as f32 + pad + knob_r
+                    };
+                    let knob_cy = b.y as f32 + b.height as f32 * 0.5;
+                    if let Some(knob) = PathBuilder::from_circle(knob_cx, knob_cy, knob_r) {
+                        fill(
+                            pixels,
+                            &knob,
+                            if *on {
+                                Color::rgb(255, 255, 255)
+                            } else {
+                                Color::rgb(218, 222, 230)
+                            },
+                        );
                     }
                 }
                 Content::Text(buffer, ink) => {
@@ -827,7 +1062,7 @@ impl Painter<'_> {
                 Content::Icon(icon) => icon.draw(pixels, b, s),
                 Content::Divider => {
                     if let Some(path) = rounded(Rect { height: 1, ..b }, 0.) {
-                        fill(pixels, &path, Color::rgba(244, 241, 234, 36));
+                        fill(pixels, &path, Color::rgba(255, 255, 255, 26));
                     }
                 }
             }
@@ -851,25 +1086,29 @@ impl Symbol {
         };
         let circle = |r| PathBuilder::from_circle(x + 8. * s, y + 8. * s, r * s).unwrap();
         match self {
-            Self::Status(SessionState::Paused) | Self::Pause => {
-                for x in [5., 11.] {
-                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.8);
+            Self::Status(SessionState::Paused) => {
+                fill(dst, &circle(4.5), PAUSE);
+            }
+            Self::Pause => {
+                for px in [5., 11.] {
+                    line(dst, &[(px, 3.5), (px, 12.5)], PAUSE, 2.4);
                 }
             }
             Self::Status(SessionState::Listening) => {
-                for (x, h) in [(3., 2.), (8., 5.), (13., 2.)] {
-                    line(dst, &[(x, 8. - h), (x, 8. + h)], INK, 2.);
-                }
+                fill(dst, &circle(4.5), EMERALD);
             }
             Self::Status(SessionState::Running) => {
-                fill(dst, &circle(6.), VERMILION);
-                line(dst, &[(8., 6.), (8., 10.)], INK, 2.);
+                fill(dst, &circle(7.0), Color::rgba(16, 185, 129, 64));
+                fill(dst, &circle(4.5), EMERALD);
             }
-            Self::Status(_) => stroke(dst, &circle(5.), INK, 1.6 * s),
+            Self::Status(SessionState::Ready) => {
+                fill(dst, &circle(4.5), EMERALD);
+            }
+            Self::Status(_) => stroke(dst, &circle(4.5), SECONDARY, 1.6 * s),
             Self::Pending => fill(dst, &circle(3.), VERMILION),
             Self::Stop => {
-                let inset = (3. * s).round() as i32;
-                let side = (10. * s).round() as u32;
+                let inset = (3.5 * s).round() as i32;
+                let side = (9. * s).round() as u32;
                 if let Some(path) = rounded(
                     Rect {
                         x: b.x + inset,
@@ -882,22 +1121,26 @@ impl Symbol {
                     fill(dst, &path, VERMILION);
                 }
             }
-            Self::Resume => line(dst, &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)], INK, 1.8),
+            Self::Resume => line(dst, &[(4.5, 2.5), (13., 8.), (4.5, 13.5), (4.5, 2.5)], EMERALD, 1.8),
             Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
             Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
-            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], INK, 2.),
+            Self::Close => {
+                line(dst, &[(4.5, 4.5), (11.5, 11.5)], INK, 1.7);
+                line(dst, &[(11.5, 4.5), (4.5, 11.5)], INK, 1.7);
+            }
+            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], EMERALD, 2.),
             Self::Mic(muted) => {
-                line(dst, &[(8., 3.), (8., 7.)], INK, 4.);
+                line(dst, &[(8., 3.), (8., 7.)], INK, 3.8);
                 line(
                     dst,
-                    &[(3., 7.), (4., 10.), (8., 12.), (12., 10.), (13., 7.)],
+                    &[(3.5, 7.), (4.5, 10.), (8., 11.8), (11.5, 10.), (12.5, 7.)],
                     INK,
-                    1.6,
+                    1.5,
                 );
-                line(dst, &[(8., 12.), (8., 15.)], INK, 1.6);
+                line(dst, &[(8., 11.8), (8., 14.5)], INK, 1.5);
                 if muted {
-                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(20, 21, 24), 4.);
-                    line(dst, &[(2., 2.), (14., 14.)], INK, 1.6);
+                    line(dst, &[(2.5, 2.5), (13.5, 13.5)], Color::rgb(20, 21, 24), 3.6);
+                    line(dst, &[(2.5, 2.5), (13.5, 13.5)], ACTION_INK, 1.6);
                 }
             }
         }

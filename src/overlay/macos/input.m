@@ -197,3 +197,79 @@ bool deskdive_input_focus(NSWindow *window, bool editing, bool discard) {
     if (editing) [view.inputContext invalidateCharacterCoordinates];
     return true;
 }
+
+typedef void (*DDPanelDismissCallback)(void);
+static id gPanelGlobalMonitor = nil;
+static id gPanelLocalMonitor = nil;
+static DDPanelDismissCallback gPanelDismissCb = NULL;
+static __weak NSWindow *gTrackedPanelWindow = nil;
+static __weak NSWindow *gTrackedPillWindow = nil;
+
+static void dd_fire_panel_dismiss(void) {
+    DDPanelDismissCallback cb = gPanelDismissCb;
+    if (cb) {
+        cb();
+    }
+}
+
+static BOOL dd_point_in_window(NSPoint screenPt, NSWindow *win) {
+    if (!win || !win.isVisible) return NO;
+    return NSPointInRect(screenPt, win.frame);
+}
+
+// Install or tear down lightweight global + local event monitors while the Quick Panel
+// popover is open so clicking anywhere outside it or pressing Escape dismisses it cleanly.
+void deskdive_panel_dismiss_monitor_set(
+    bool active,
+    NSWindow *panel_win,
+    NSWindow *pill_win,
+    DDPanelDismissCallback cb
+) {
+    if (!active) {
+        if (gPanelGlobalMonitor) {
+            [NSEvent removeMonitor:gPanelGlobalMonitor];
+            gPanelGlobalMonitor = nil;
+        }
+        if (gPanelLocalMonitor) {
+            [NSEvent removeMonitor:gPanelLocalMonitor];
+            gPanelLocalMonitor = nil;
+        }
+        gPanelDismissCb = NULL;
+        gTrackedPanelWindow = nil;
+        gTrackedPillWindow = nil;
+        return;
+    }
+
+    gTrackedPanelWindow = panel_win;
+    gTrackedPillWindow = pill_win;
+    gPanelDismissCb = cb;
+    if (gPanelGlobalMonitor || gPanelLocalMonitor) {
+        return;
+    }
+
+    NSEventMask globalMask =
+        NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskKeyDown;
+    gPanelGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:globalMask
+                                                                 handler:^(NSEvent *event) {
+        if (event.type == NSEventTypeKeyDown) {
+            if (event.keyCode == 53) {
+                dd_fire_panel_dismiss();
+            }
+            return;
+        }
+        NSPoint loc = [NSEvent mouseLocation];
+        if (!dd_point_in_window(loc, gTrackedPanelWindow) &&
+            !dd_point_in_window(loc, gTrackedPillWindow)) {
+            dd_fire_panel_dismiss();
+        }
+    }];
+
+    gPanelLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                               handler:^NSEvent *(NSEvent *event) {
+        if (event.keyCode == 53) {
+            dd_fire_panel_dismiss();
+            return nil;
+        }
+        return event;
+    }];
+}

@@ -145,6 +145,16 @@ impl Chrome {
     }
 
     pub fn panel_click(&mut self, x: i32, y: i32) -> Option<PanelAction> {
+        let closing = self
+            .view
+            .as_ref()
+            .and_then(|v| v.targets().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t))
+            == Some(&panel::PanelTarget::Close);
+        if closing {
+            self.drag = None;
+            self.close();
+            return None;
+        }
         let (changed, action) = self.panel.click(self.view.as_ref()?, x, y);
         self.drag = None;
         if matches!(

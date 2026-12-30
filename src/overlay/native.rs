@@ -2389,6 +2389,11 @@ impl<S: Surfaces> Hud<S> {
                     }
                 }
                 UiInput::CancelDrag => self.chrome.cancel_drag(),
+                UiInput::Escape if self.chrome.open || self.chrome.dragging() => {
+                    self.chrome.cancel_drag();
+                    self.chrome.close();
+                    repaint = true;
+                }
                 _ if !active => {}
                 UiInput::PanelClick(x, y) if self.last_panel_gen == Some(panel_gen) => {
                     if let Some(action) = self.chrome.panel_click(x, y) {

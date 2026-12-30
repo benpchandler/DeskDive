@@ -65,6 +65,12 @@ unsafe extern "C" {
     fn deskdive_input_anchor(window: Id, local: CGRect);
     fn deskdive_input_focus(window: Id, editing: bool, discard: bool) -> bool;
     fn deskdive_panel_apply_vibrancy(window: Id, corner_radius: f64, content: Id);
+    fn deskdive_panel_dismiss_monitor_set(
+        active: bool,
+        panel_win: Id,
+        pill_win: Id,
+        cb: Option<unsafe extern "C" fn()>,
+    );
 }
 
 fn sync_document(window: Id, editor: &Editor) {
@@ -229,6 +235,13 @@ pub(super) fn post_wake() {
 }
 
 static REDRAW: AtomicBool = AtomicBool::new(false);
+static PANEL_DISMISS: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn on_panel_outside_dismiss() {
+    PANEL_DISMISS.store(true, Ordering::Release);
+    post_wake();
+}
+
 unsafe extern "C" fn display_changed(_: u32, flags: u32, _: *const c_void) {
     if flags & 1 == 0 {
         REDRAW.store(true, Ordering::Release);
@@ -272,6 +285,9 @@ impl Application {
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
                     w.events.push(UiInput::Redraw);
+                }
+                if PANEL_DISMISS.swap(false, Ordering::AcqRel) {
+                    w.events.push(UiInput::Escape);
                 }
                 if w.events.len() != before {
                     if let Some(wake) = &w.wake {
@@ -851,6 +867,15 @@ impl Windows {
         Ok(())
     }
     fn publish(&self) {
+        let panel_open = self.visible && self.panel.ordered;
+        unsafe {
+            deskdive_panel_dismiss_monitor_set(
+                panel_open,
+                self.panel.window.0,
+                self.pill.window.0,
+                panel_open.then_some(on_panel_outside_dismiss),
+            );
+        }
         let ids = [
             self.canvas.id(),
             if self.pill.ordered {
@@ -913,6 +938,9 @@ impl Windows {
                 }
             }
         } else {
+            unsafe {
+                deskdive_panel_dismiss_monitor_set(false, null_mut(), null_mut(), None);
+            }
             HUD.lock().unwrap().publish(None);
         }
         Ok(())
@@ -1101,6 +1129,9 @@ impl Windows {
 }
 impl Drop for Windows {
     fn drop(&mut self) {
+        unsafe {
+            deskdive_panel_dismiss_monitor_set(false, null_mut(), null_mut(), None);
+        }
         self.blur(false);
         let _ = self.set_visible(false);
     }
