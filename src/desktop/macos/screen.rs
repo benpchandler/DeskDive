@@ -183,10 +183,6 @@ unsafe extern "C" {
 
 static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, [u32; 3])>> = Mutex::new(None);
 
-pub(crate) fn set_resident_hud_canvas(pid: u32, canvas_window_id: u32) {
-    set_resident_hud_windows(pid, [canvas_window_id, 0, 0]);
-}
-
 pub(crate) fn set_resident_hud_windows(pid: u32, window_ids: [u32; 3]) {
     if pid != 0
         && window_ids.iter().any(|&id| id != 0)
@@ -2740,7 +2736,7 @@ mod tests {
 
     #[test]
     fn resident_hud_canvas_registration_matches_and_clears() {
-        set_resident_hud_canvas(4242, 9001);
+        set_resident_hud_windows(4242, [9001, 0, 0]);
         assert!(is_resident_hud_canvas(4242, 9001));
         assert!(!is_resident_hud_canvas(4242, 9002));
         assert!(!is_resident_hud_canvas(4243, 9001));
