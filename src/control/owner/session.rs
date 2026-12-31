@@ -394,7 +394,29 @@ impl Owner {
         if status.state != Reviewing {
             status.review_id = None;
         }
+        status.physical_idle_remaining_ms = self.physical_idle_remaining_ms();
         status
+    }
+
+    /// Remaining idle window before actuation is safe. `None` means no wait.
+    pub(super) fn physical_idle_remaining_ms(&self) -> Option<u64> {
+        let window = self.config.auto_resume_on_user_idle?;
+        let now = Instant::now();
+        let until = if self.status.state == Paused
+            && self.status.pause_cause == Some(PauseCause::PhysicalTakeover)
+        {
+            self.auto_resume_at?
+        } else if self.status.state == Ready {
+            let last = self.last_physical_input_at?;
+            if now.saturating_duration_since(last) >= window {
+                return None;
+            }
+            last + window
+        } else {
+            return None;
+        };
+        let remaining = until.saturating_duration_since(now);
+        (remaining > Duration::ZERO).then_some(remaining.as_millis() as u64)
     }
 
     // Preparing a target may still be waiting on native hit testing. Publish

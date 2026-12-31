@@ -585,7 +585,7 @@ impl<'a> Dispatcher<'a> {
         self
     }
 
-    fn with_hud_session(mut self, enabled: bool) -> Self {
+    pub fn with_hud_session(mut self, enabled: bool) -> Self {
         self.use_hud_session = enabled;
         self
     }
@@ -1968,37 +1968,38 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl Dispatcher<'_> {
-    /// If the user just took over the mouse/keyboard (yielding automation in standalone MCP),
-    /// hold the tool call open until the user stops interacting and `Owner` auto-resumes to Ready.
-    async fn wait_for_user_idle_resume(&self) {
+    /// Hold observe/act until local input has settled.
+    ///
+    /// Standalone MCP reports `ready` while the user is still moving the mouse;
+    /// `desktop_act` then hits Owner's Ready+recent-physical yield, which pauses,
+    /// retires the generation, and returns -32001. Wait here (capped) so status
+    /// and actuation agree, and so a retry does not nack as a stale observation.
+    async fn wait_for_user_idle_resume(&self, for_actuation: bool) {
+        // Standalone MCP sets this. Tests that mock IPC panic on extra status
+        // probes, so skip unless the resident HUD path (or an explicit test) is on.
         if !self.use_hud_session {
             return;
         }
-        let Ok(status) = self.host.status().await else {
-            return;
-        };
-        if status.state != SessionState::Paused
-            || status.pause_cause != Some(control::PauseCause::PhysicalTakeover)
-        {
-            return;
-        }
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+        let deadline = Instant::now() + MAX_WAIT;
         loop {
-            let Ok(st) = self.host.status().await else {
-                break;
+            let Ok(status) = self.host.status().await else {
+                return;
             };
-            if st.state != SessionState::Paused
-                || st.pause_cause != Some(control::PauseCause::PhysicalTakeover)
-            {
-                break;
+            let paused_takeover = status.state == SessionState::Paused
+                && status.pause_cause == Some(control::PauseCause::PhysicalTakeover);
+            let remaining_ms = status.physical_idle_remaining_ms.unwrap_or(0);
+            // Observe is read-only: wait only for an actual physical pause so a
+            // combined observe+act does not pay the idle window twice.
+            if !paused_takeover && (!for_actuation || remaining_ms == 0) {
+                return;
             }
-            if Instant::now() >= deadline {
-                break;
+            let now = Instant::now();
+            if now >= deadline {
+                return;
             }
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-            }
+            let slice = std::time::Duration::from_millis(remaining_ms.clamp(50, 200));
+            tokio::time::sleep(slice.min(deadline.saturating_duration_since(now))).await;
         }
     }
 
@@ -2014,7 +2015,7 @@ impl Dispatcher<'_> {
             return Err(error(-32602, "Expected an arguments object"));
         }
         if matches!(name, "desktop_observe" | "desktop_act") {
-            self.wait_for_user_idle_resume().await;
+            self.wait_for_user_idle_resume(name == "desktop_act").await;
         }
         let _claim = match &self.call_claim_dir {
             Some(dir) if tool_needs_desktop_claim(name) => {
@@ -2377,8 +2378,17 @@ impl Dispatcher<'_> {
 impl ClientSession<'_> {
     fn implicit(&self, status: &ControlStatus) -> Envelope {
         let mut header = envelope(status);
-        if let Some(view) = self.views.lock().unwrap().last.as_ref() {
-            header.observation_id = Some(view.id);
+        let mut views = self.views.lock().unwrap();
+        if let Some(view) = views.last.as_ref() {
+            if status.observation_id == Some(view.id) {
+                header.observation_id = Some(view.id);
+            } else {
+                // A physical-idle yield retires observation_id. Reusing the
+                // cached view mixes a new generation with a stale frame and
+                // nacks as "Stale observation" on every retry.
+                views.last = None;
+                header.observation_id = status.observation_id;
+            }
         }
         header
     }

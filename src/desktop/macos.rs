@@ -23,7 +23,7 @@ pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{
     capture_capabilities, capture_for_hud_session, clear_resident_hud_canvas,
-    current_hud_window_ids, find_window_bounds_by_app, screens, set_resident_hud_canvas,
+    current_hud_window_ids, find_window_bounds_by_app, screens, set_resident_hud_windows,
     stop_resident_stream,
 };
 
@@ -257,6 +257,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFRef;
+    fn CFBooleanGetTypeID() -> usize;
     fn CFRetain(value: CFRef) -> CFRef;
     fn CFRelease(value: CFRef);
     fn CFEqual(a: CFRef, b: CFRef) -> u8;
@@ -414,7 +415,11 @@ impl OwnedCF {
         }
     }
 
-    fn long_string(&self, name: &CStr, max_bytes: usize) -> Result<Option<String>, ProtectedEntryReason> {
+    fn long_string(
+        &self,
+        name: &CStr,
+        max_bytes: usize,
+    ) -> Result<Option<String>, ProtectedEntryReason> {
         let Some(value) = self.attribute(name)? else {
             return Ok(None);
         };
@@ -453,6 +458,18 @@ impl OwnedCF {
             }
         }
         Ok(None)
+    }
+
+    fn bool_value(&self, name: &CStr) -> Result<Option<bool>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        unsafe {
+            if CFGetTypeID(value.0) != CFBooleanGetTypeID() {
+                return Ok(None);
+            }
+            Ok(Some(CFEqual(value.0, kCFBooleanTrue) != 0))
+        }
     }
 
     fn focused_control(
@@ -877,6 +894,28 @@ impl MacDesktop {
     }
 }
 
+/// Prefer hud-session capture (which excludes the live pill). Retry briefly after
+/// `hud_progress` because the overlay can be mid-layout when the first observe lands.
+fn try_resident_capture(
+    display_id: u32,
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Option<(image::RgbaImage, bool, u64)> {
+    for attempt in 0..4 {
+        if let Some(frame) =
+            crate::hud_session::try_capture_default(display_id, bounds, target_size)
+        {
+            return Some(frame);
+        }
+        if attempt + 1 < 4 && crate::hud_session::is_socket_available() {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 impl Driver for MacDesktop {
     fn core(&self) -> &DesktopCore {
         &self.core
@@ -897,8 +936,7 @@ impl Driver for MacDesktop {
         let current = self.screens.read().unwrap().clone();
         if self.exclusions().is_empty()
             && let Some(single) = current.iter().find(|s| s.pixels == bounds)
-            && let Some((img, _warm, _ms)) =
-                crate::hud_session::try_capture_default(single.id, bounds, None)
+            && let Some((img, _warm, _ms)) = try_resident_capture(single.id, bounds, None)
         {
             return Ok(img);
         }
@@ -914,7 +952,7 @@ impl Driver for MacDesktop {
         if self.exclusions().is_empty()
             && let Some(single) = current.iter().find(|s| s.pixels == bounds)
             && let Some((img, _warm, _ms)) =
-                crate::hud_session::try_capture_default(single.id, bounds, Some(target_size))
+                try_resident_capture(single.id, bounds, Some(target_size))
         {
             return Ok(img);
         }

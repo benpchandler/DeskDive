@@ -1659,7 +1659,7 @@ mod unix_impl {
 
     fn register_canvas(status: &HudSessionStatus) {
         #[cfg(target_os = "macos")]
-        crate::desktop::macos::set_resident_hud_canvas(status.pid, status.hud_window_ids[0]);
+        crate::desktop::macos::set_resident_hud_windows(status.pid, status.hud_window_ids);
         #[cfg(not(target_os = "macos"))]
         let _ = status;
     }
