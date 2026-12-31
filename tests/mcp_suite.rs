@@ -147,7 +147,9 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                 assert!(properties["coordinates"].is_object());
                 for action in [
                     "text",
+                    "type_text",
                     "key",
+                    "press_key",
                     "click",
                     "move",
                     "drag",
@@ -168,6 +170,23 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
                         "missing action {action}"
                     );
                 }
+                let block = &properties["update"]["properties"]["block"]["items"]["properties"];
+                for step in [
+                    "key",
+                    "press_key",
+                    "text",
+                    "type_text",
+                    "wait",
+                    "wait_until",
+                ] {
+                    assert!(block.get(step).is_some(), "missing block step {step}");
+                }
+                assert_eq!(
+                    block["press_key"]["properties"]["chord"]["type"],
+                    json!(["array", "string"])
+                );
+                assert!(block["wait"]["properties"]["duration_ms"].is_object());
+                assert!(block["wait_until"]["properties"]["duration_ms"].is_object());
             } else {
                 assert!(properties.get("post_action").is_none());
                 assert!(properties.get("return_observation").is_none());
@@ -1141,6 +1160,7 @@ async fn mcp_rejects_invalid_actions_before_submission() {
         json!({"move":{"target":{"point":{"x":-0.01,"y":0.5}}}}),
         json!({"move":{"target":{"point":{"x":0.5,"y":1.01}}}}),
         json!({"key":{"chord":[]}}),
+        json!({"key":{"chord":"cmd+"}}),
     ] {
         for args in [
             json!({"action":action}),
@@ -1150,6 +1170,13 @@ async fn mcp_rejects_invalid_actions_before_submission() {
         ] {
             requests.push(call(requests.len() as i64, "desktop_act", args));
         }
+    }
+    for args in [
+        json!({"update":{"block":[{"key":{"chord":"cmd+"}}]}}),
+        json!({"update":{"block":[{"wait":{"ms":1,"duration_ms":2}}]}}),
+        json!({"update":{"block":[{"hold":{"duration_ms":1}}]}}),
+    ] {
+        requests.push(call(requests.len() as i64, "desktop_act", args));
     }
     assert_invalid_before_submit(&requests).await;
 }
@@ -3313,11 +3340,7 @@ async fn mcp_window_attention_and_dismissible_bubbles_roundtrip() {
                     "bounds": {"x": 120, "y": 90, "width": 700, "height": 500}
                 }),
             ),
-            call(
-                2,
-                "overlay_window_attention",
-                json!({"action": "clear"}),
-            ),
+            call(2, "overlay_window_attention", json!({"action": "clear"})),
             call(
                 3,
                 "overlay_bubble",
@@ -3339,7 +3362,11 @@ async fn mcp_window_attention_and_dismissible_bubbles_roundtrip() {
                     "body": "Checked TLE-4586"
                 }),
             ),
-            call(5, "overlay_bubble", json!({"action": "dismiss", "id": "b1"})),
+            call(
+                5,
+                "overlay_bubble",
+                json!({"action": "dismiss", "id": "b1"}),
+            ),
             call(6, "overlay_bubble", json!({"action": "clear"})),
         ],
     )
@@ -3519,7 +3546,9 @@ async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_repl
             let mut id_a = String::new();
             for _ in 0..40 {
                 let cur = list_bubbles_at(&sock_b).unwrap();
-                if let Some(b) = cur.iter().find(|b| b.owner_id.as_deref() == Some(owner_a.as_str()))
+                if let Some(b) = cur
+                    .iter()
+                    .find(|b| b.owner_id.as_deref() == Some(owner_a.as_str()))
                     && b.status == BubbleAgentStatus::Waiting
                 {
                     id_a = b.id.clone();
@@ -3554,9 +3583,11 @@ async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_repl
             assert!(bubbles.iter().any(|b| {
                 b.id == id_a && b.agent_label.as_deref() == Some("Gemini Neon High · Antigravity")
             }));
-            assert!(bubbles
-                .iter()
-                .any(|b| b.id == id_b && b.agent_label.as_deref() == Some("GPT-5.4 · Codex")));
+            assert!(
+                bubbles
+                    .iter()
+                    .any(|b| b.id == id_b && b.agent_label.as_deref() == Some("GPT-5.4 · Codex"))
+            );
 
             // Client B cannot dismiss Client A's bubble.
             let cross_dismiss = dispatcher_b
@@ -3613,12 +3644,16 @@ async fn mcp_multi_agent_concurrent_bubbles_wait_reply_and_piggybacked_user_repl
     // Dropping Client B flips only Client B's bubble to Idle while Client A's stays Active.
     drop(dispatcher_b);
     let after_drop = list_bubbles_at(&sock).unwrap();
-    assert!(after_drop
-        .iter()
-        .any(|b| b.id == id_b && b.status == BubbleAgentStatus::Idle));
-    assert!(after_drop
-        .iter()
-        .any(|b| b.id == id_a && b.status == BubbleAgentStatus::Active));
+    assert!(
+        after_drop
+            .iter()
+            .any(|b| b.id == id_b && b.status == BubbleAgentStatus::Idle)
+    );
+    assert!(
+        after_drop
+            .iter()
+            .any(|b| b.id == id_a && b.status == BubbleAgentStatus::Active)
+    );
 
     drop(dispatcher_a);
     assert!(revoke_at(&sock).expect("revoke"));
@@ -3632,11 +3667,7 @@ async fn desktop_read_page_validates_schema_and_rejects_unknown_params() {
     let control = io.start().await;
     let replies = exchange(
         &control,
-        &[call(
-            77,
-            "desktop_read_page",
-            json!({"unknown_flag": true}),
-        )],
+        &[call(77, "desktop_read_page", json!({"unknown_flag": true}))],
     )
     .await;
     assert_eq!(replies.len(), 1);
@@ -3645,6 +3676,86 @@ async fn desktop_read_page_validates_schema_and_rejects_unknown_params() {
         "unknown parameter must be rejected: {}",
         replies[0]
     );
+}
+
+#[tokio::test]
+async fn mcp_action_block_accepts_host_key_chord_and_duration_aliases() {
+    async fn run_block(steps: Value) -> (Arc<Harness>, Value) {
+        let io = Arc::new(Harness::default());
+        let mut cfg = deskdive::control::ControlConfig::default();
+        cfg.action_block_enabled = true;
+        let control = io.start_with_config(cfg).await;
+        let replies = exchange(
+            &control,
+            &[call(
+                1,
+                "desktop_act",
+                json!({
+                    "update": {"block": steps},
+                    "post_action": "client_managed"
+                }),
+            )],
+        )
+        .await;
+        control.stop().await.unwrap();
+        (io, replies.into_iter().next().unwrap())
+    }
+
+    let (io, reply) = run_block(json!([{"key": {"chord": ["Command", "Space"]}}])).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["outcome"]["status"],
+        "completed"
+    );
+    assert!(matches!(
+        &io.applied.lock().unwrap()[..],
+        [(_, Primitive::Key { chord })] if chord == &["Command".to_string(), "Space".into()]
+    ));
+
+    let (io, reply) = run_block(json!([{"press_key": {"chord": "cmd+space"}}])).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(matches!(
+        &io.applied.lock().unwrap()[..],
+        [(_, Primitive::Key { chord })] if chord == &["cmd".to_string(), "space".into()]
+    ));
+
+    let (io, reply) = run_block(json!([
+        {"wait": {"duration_ms": 1}},
+        {"type_text": {"text": "ok"}}
+    ]))
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["outcome"]["completed_steps"],
+        2
+    );
+    assert!(matches!(
+        &io.applied.lock().unwrap()[..],
+        [(_, Primitive::Text(text))] if text == "ok"
+    ));
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let reply = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({
+                "action": {"press_key": {"chord": "cmd+a"}},
+                "post_action": "client_managed"
+            }),
+        )],
+    )
+    .await
+    .remove(0);
+    control.stop().await.unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["status"], "executed");
+    assert!(matches!(
+        &io.applied.lock().unwrap()[..],
+        [(_, Primitive::Key { chord })] if chord == &["cmd".to_string(), "a".into()]
+    ));
 }
 
 #[tokio::test]
