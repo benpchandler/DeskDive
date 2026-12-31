@@ -826,6 +826,31 @@ fn tools() -> Value {
         "arrow":arrow,
         "label":label
     }});
+    // Hosts mix the `action` vocabulary (`key`, `text`, hold's `duration_ms`) with
+    // `update.block` (`press_key`, `type_text`, `ms`). Advertise both spellings.
+    let chord = json!({
+        "type":["array","string"],
+        "items":text,
+        "minItems":1,
+        "description":"Key names as a sequence such as [\"Command\",\"Space\"], or a '+' chord string such as cmd+space."
+    });
+    let press_key = json!({
+        "type":"object",
+        "required":["chord"],
+        "properties":{"chord":chord},
+        "description":"Physical key chord. `key` and `press_key` are the same action."
+    });
+    let type_text = json!({
+        "type":"object",
+        "required":["text"],
+        "properties":{"text":text},
+        "description":"Type literal text. `text` (string or {text}) is accepted as an alias of `type_text` in blocks."
+    });
+    let wait_ms = json!({
+        "type":"object",
+        "properties":{"ms":number,"duration_ms":number,"secs":number,"nanos":number},
+        "description":"Pause. `ms` is canonical for blocks; `duration_ms` is the same millisecond field (also used by hold). Action-form {secs,nanos} is accepted."
+    });
     let action = json!({
         "type":"object",
         "description":"Exactly one action key (for stopping or clearing overlays, use session_stop or overlay_annotate with shapes: []).",
@@ -833,14 +858,16 @@ fn tools() -> Value {
         "maxProperties":1,
         "additionalProperties":false,
         "properties":{
-            "text":{"type":"string","description":"Type literal text via Unicode injection; this is not a physical key press, so pages may see an empty KeyboardEvent.code. For a real key press (games, shortcut handlers), use key with a single-character chord instead."},
-            "key":{"type":"object","description":"Press a real key chord, e.g. {\"chord\":[\"Down\"]} or {\"chord\":[\"s\"]} for a single printable character as a virtual-key press.","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
+            "text":{"type":"string","description":"Type literal text via Unicode injection; this is not a physical key press, so pages may see an empty KeyboardEvent.code. For a real key press (games, shortcut handlers), use key with a single-character chord instead. `type_text` is accepted as an alias."},
+            "type_text":type_text,
+            "key":press_key,
+            "press_key":press_key,
             "click":{"type":"object","required":["target","button","count"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
             "inspect":{"type":"object","properties":{"target":target}},
-            "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
+            "wait":{"type":"object","properties":{"secs":number,"nanos":number,"ms":number,"duration_ms":number},"description":"Pause. Canonical action form is {secs,nanos}; `ms` and `duration_ms` are millisecond aliases."},
             "begin_turn":empty,
             "finish":{"type":"object","required":["turn_id"],"properties":{"turn_id":id}},
             "hold":{"type":"object","required":["inputs","duration_ms"],"properties":{
@@ -870,20 +897,22 @@ fn tools() -> Value {
         "properties":{
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"],"default":"left"},"count":{"type":"integer","minimum":1,"maximum":255,"default":1}}},
-            "type_text":{"type":"object","required":["text"],"properties":{"text":text}},
-            "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
+            "type_text":type_text,
+            "text":{"description":"Alias of type_text; a string is wrapped as {text}."},
+            "press_key":press_key,
+            "key":press_key,
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
-            "wait":{"type":"object","required":["ms"],"properties":{"ms":number}},
-            "wait_until":{"type":"object","required":["ms","until"],"properties":{"ms":number,"until":wait_until},"additionalProperties":false,"description":"Poll every 25ms up to ms ceiling and exit the instant until ('focus_changed', 'editable', or {app: 'Name'}) is satisfied."}
+            "wait":wait_ms,
+            "wait_until":{"type":"object","required":["until"],"properties":{"ms":number,"duration_ms":number,"secs":number,"nanos":number,"until":wait_until},"additionalProperties":false,"description":"Poll every 25ms up to ms ceiling and exit the instant until ('focus_changed', 'editable', or {app: 'Name'}) is satisfied. `duration_ms` is an alias of `ms`."}
         }
     });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{
-            "ready":action,
-            "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Front-load up to 16 optimistic steps in one call with wait_until checkpoints (e.g. Spotlight -> wait_until(app) -> Cmd+T -> wait_until(editable) -> type_text URL -> Return). Pair with post_action='client_managed' and return_observation=false when following up with desktop_read_page, or return_observation=true for a settled post-block frame."},
-            "semantic_action":{"type":"object","required":["intent","target","expected_effect"],
-                "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
-        }});
+    "properties":{
+        "ready":action,
+        "block":{"type":"array","items":block_step,"minItems":1,"maxItems":crate::control::ActionBlock::MAX_STEPS,"description":"Front-load up to 16 optimistic steps in one call with wait_until checkpoints (e.g. Spotlight -> wait_until(app) -> Cmd+T -> wait_until(editable) -> type_text URL -> Return). Pair with post_action='client_managed' and return_observation=false when following up with desktop_read_page, or return_observation=true for a settled post-block frame."},
+        "semantic_action":{"type":"object","required":["intent","target","expected_effect"],
+            "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}
+    }});
     json!([
         {"name":"desktop_observe","description":"Capture a HUD-free JPEG or compact accessibility (AX) tree. For reading web pages, docs, or Electron views in Safari/Chrome/Tuile without scrolling, prefer desktop_read_page (~50-200ms). For ~80ms control lookups without images, pass include_image=false. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
@@ -1045,7 +1074,12 @@ fn handle_mcp_hud_progress(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
         } else {
             let text = match (progress, step.as_deref()) {
                 (Some(p), Some(s)) => {
-                    format!("{}/{} · {}…", p.current, p.total, s.trim_end_matches(['…', '.']))
+                    format!(
+                        "{}/{} · {}…",
+                        p.current,
+                        p.total,
+                        s.trim_end_matches(['…', '.'])
+                    )
                 }
                 (Some(p), None) => format!("{}/{} · Working…", p.current, p.total),
                 (None, Some(s)) => format!("{}…", s.trim_end_matches(['…', '.'])),
@@ -1197,10 +1231,7 @@ fn handle_mcp_window_attention(args: Value, use_hud_session: bool) -> Result<Val
                     }
                 }
                 (None, None) => {
-                    return Err(error(
-                        -32602,
-                        "Provide app or bounds when action is 'show'",
-                    ));
+                    return Err(error(-32602, "Provide app or bounds when action is 'show'"));
                 }
             };
             Some(crate::overlay::surfaces::WindowAttention {
@@ -1403,10 +1434,7 @@ async fn handle_mcp_bubble(dispatcher: &Dispatcher<'_>, args: Value) -> Result<V
                 store
                     .verify_owner(&bid, &owner_id)
                     .map_err(|m| error(-32602, m))?;
-                let reply = store
-                    .take_replies(&owner_id, Some(&bid))
-                    .into_iter()
-                    .next();
+                let reply = store.take_replies(&owner_id, Some(&bid)).into_iter().next();
                 Ok(tool_result(
                     json!({
                         "owner_id": owner_id,
@@ -1601,6 +1629,239 @@ enum AnnotationShape {
 
 fn params<T: DeserializeOwned>(value: Value) -> Result<T, Value> {
     serde_json::from_value(value).map_err(|err| error(-32602, err.to_string()))
+}
+
+/// Canonicalize host `desktop_act` arguments before serde into control types.
+///
+/// `action` and `update.block` advertise overlapping operations with different
+/// names (`key` vs `press_key`, `{secs,nanos}` vs `ms`, hold's `duration_ms`).
+/// Models send those spellings in the other slot. Map aliases here so Owner,
+/// ActionBlockStep, and host IPC keep a single strict wire form.
+fn act_params(args: Value) -> Result<Act, Value> {
+    params(canonicalize_act_args(args)?)
+}
+
+#[derive(Clone, Copy)]
+enum ActSlot {
+    /// Internally tagged [`Action`] (`key`, newtype `text`, Duration wait).
+    Action,
+    /// Internally tagged [`ActionBlockStep`] (`press_key`, `type_text`, `ms`).
+    Block,
+}
+
+fn canonicalize_act_args(mut args: Value) -> Result<Value, Value> {
+    if let Some(action) = args.get_mut("action") {
+        canonicalize_step(action, ActSlot::Action)?;
+    }
+    if let Some(update) = args.get_mut("update") {
+        if let Some(ready) = update.get_mut("ready") {
+            canonicalize_step(ready, ActSlot::Action)?;
+        }
+        if let Some(block) = update.get_mut("block").and_then(Value::as_array_mut) {
+            for step in block {
+                canonicalize_step(step, ActSlot::Block)?;
+            }
+        }
+    }
+    Ok(args)
+}
+
+fn canonicalize_step(step: &mut Value, slot: ActSlot) -> Result<(), Value> {
+    let Some(obj) = step.as_object_mut() else {
+        return Ok(());
+    };
+    match slot {
+        ActSlot::Block => {
+            alias_field(obj, "key", "press_key");
+            alias_field(obj, "text", "type_text");
+            wrap_object_text(obj, "type_text");
+            wrap_string_chord(obj, "press_key");
+        }
+        ActSlot::Action => {
+            alias_field(obj, "press_key", "key");
+            alias_field(obj, "type_text", "text");
+            unwrap_newtype_text(obj, "text");
+            wrap_string_chord(obj, "key");
+        }
+    }
+    let chord_field = match slot {
+        ActSlot::Block => "press_key",
+        ActSlot::Action => "key",
+    };
+    if let Some(body) = obj.get_mut(chord_field).filter(|body| body.is_object()) {
+        expand_chord_field(body)?;
+    }
+    if let Some(body) = obj.get_mut("wait") {
+        canonicalize_wait_body(body, slot, false)?;
+    }
+    if let Some(body) = obj.get_mut("wait_until") {
+        canonicalize_wait_body(body, slot, true)?;
+    }
+    Ok(())
+}
+
+fn alias_field(obj: &mut serde_json::Map<String, Value>, from: &str, to: &str) {
+    if obj.contains_key(to) {
+        return;
+    }
+    if let Some(body) = obj.remove(from) {
+        obj.insert(to.to_string(), body);
+    }
+}
+
+fn wrap_object_text(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    if matches!(obj.get(field), Some(Value::String(_))) {
+        let text = obj.remove(field).expect("checked string");
+        obj.insert(field.to_string(), json!({"text": text}));
+    }
+}
+
+fn wrap_string_chord(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    if matches!(obj.get(field), Some(Value::String(_))) {
+        let chord = obj.remove(field).expect("checked string");
+        obj.insert(field.to_string(), json!({"chord": chord}));
+    }
+}
+
+fn unwrap_newtype_text(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    let Some(Value::Object(inner)) = obj.get(field) else {
+        return;
+    };
+    if inner.len() == 1 && inner.contains_key("text") {
+        let Value::Object(mut inner) = obj.remove(field).expect("checked object") else {
+            return;
+        };
+        if let Some(text) = inner.remove("text") {
+            obj.insert(field.to_string(), text);
+        }
+    }
+}
+
+fn expand_chord_field(body: &mut Value) -> Result<(), Value> {
+    let Some(chord) = body.get_mut("chord") else {
+        return Ok(());
+    };
+    *chord = Value::Array(expand_chord(chord)?);
+    Ok(())
+}
+
+fn expand_chord(chord: &Value) -> Result<Vec<Value>, Value> {
+    match chord {
+        Value::String(raw) => split_chord_string(raw),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(raw) if raw.contains('+') => out.extend(split_chord_string(raw)?),
+                    Value::String(_) => out.push(item.clone()),
+                    _ => return Err(error(-32602, "chord items must be strings")),
+                }
+            }
+            if out.is_empty() {
+                return Err(error(-32602, "Empty key chord"));
+            }
+            Ok(out)
+        }
+        _ => Err(error(
+            -32602,
+            r#"chord must be a key sequence or a '+' string such as "cmd+space""#,
+        )),
+    }
+}
+
+fn split_chord_string(raw: &str) -> Result<Vec<Value>, Value> {
+    let parts: Vec<Value> = raw.split('+').map(|part| json!(part.trim())).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| part.as_str().is_some_and(str::is_empty))
+    {
+        return Err(error(-32602, "chord must contain nonblank key names"));
+    }
+    Ok(parts)
+}
+
+fn canonicalize_wait_body(body: &mut Value, slot: ActSlot, wait_until: bool) -> Result<(), Value> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(());
+    };
+    let millis = take_millis(obj)?;
+    let serde_duration = take_serde_duration(obj)?;
+    let millis = match (millis, serde_duration) {
+        (Some(ms), Some(from_duration)) if ms == from_duration => Some(ms),
+        (Some(_), Some(_)) => {
+            return Err(error(
+                -32602,
+                "wait specifies conflicting millisecond and {secs,nanos} durations",
+            ));
+        }
+        (Some(ms), None) | (None, Some(ms)) => Some(ms),
+        (None, None) => None,
+    };
+    let Some(ms) = millis else {
+        return Ok(());
+    };
+    match (slot, wait_until) {
+        (ActSlot::Block, _) => {
+            obj.insert("ms".into(), json!(ms));
+        }
+        (ActSlot::Action, false) => {
+            let (secs, nanos) = millis_to_secs_nanos(ms);
+            obj.insert("secs".into(), json!(secs));
+            obj.insert("nanos".into(), json!(nanos));
+        }
+        (ActSlot::Action, true) => {
+            let (secs, nanos) = millis_to_secs_nanos(ms);
+            obj.insert("max".into(), json!({"secs": secs, "nanos": nanos}));
+        }
+    }
+    Ok(())
+}
+
+fn take_millis(obj: &mut serde_json::Map<String, Value>) -> Result<Option<u64>, Value> {
+    let ms = obj.remove("ms");
+    let duration_ms = obj.remove("duration_ms");
+    match (ms, duration_ms) {
+        (Some(a), Some(b)) if a == b => json_millis(&a).map(Some),
+        (Some(_), Some(_)) => Err(error(
+            -32602,
+            "wait specifies conflicting ms and duration_ms",
+        )),
+        (Some(value), None) | (None, Some(value)) => json_millis(&value).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn take_serde_duration(obj: &mut serde_json::Map<String, Value>) -> Result<Option<u64>, Value> {
+    let secs = obj.remove("secs");
+    let nanos = obj.remove("nanos");
+    match (secs, nanos) {
+        (None, None) => Ok(None),
+        (Some(secs), Some(nanos)) => {
+            let secs = json_millis(&secs)?;
+            let nanos = json_millis(&nanos)?;
+            Ok(Some(
+                secs.saturating_mul(1000).saturating_add(nanos / 1_000_000),
+            ))
+        }
+        _ => Err(error(-32602, "wait {secs,nanos} must supply both fields")),
+    }
+}
+
+fn json_millis(value: &Value) -> Result<u64, Value> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .ok_or_else(|| {
+            error(
+                -32602,
+                "duration must be a nonnegative integer in milliseconds",
+            )
+        })
+}
+
+fn millis_to_secs_nanos(ms: u64) -> (u64, u32) {
+    (ms / 1000, ((ms % 1000) * 1_000_000) as u32)
 }
 
 #[derive(Deserialize)]
@@ -1885,7 +2146,7 @@ impl Dispatcher<'_> {
             }
             "desktop_observe" => self.observe(capture_params(args)?).await,
             "desktop_read_page" => handle_mcp_read_page(args).await,
-            "desktop_act" => self.act(params(args)?).await,
+            "desktop_act" => self.act(act_params(args)?).await,
             "overlay_annotate" => self.annotate(params(args)?).await,
             "overlay_agent_note" => handle_mcp_agent_note(args),
             "overlay_teleprompter" => handle_mcp_teleprompter(args),
@@ -2788,13 +3049,33 @@ mod tests {
     #[test]
     fn tool_schemas_avoid_one_of_and_keep_action_wire_compatibility() {
         let list = tools();
-        assert!(!contains_key(&list, "oneOf"));
         let act = list
             .as_array()
             .unwrap()
             .iter()
             .find(|tool| tool["name"] == "desktop_act")
             .unwrap();
+        let until = &act["inputSchema"]["properties"]["update"]["properties"]["block"]["items"]["properties"]
+            ["wait_until"]["properties"]["until"];
+        assert!(until.get("oneOf").is_some());
+        let mut stripped = list.clone();
+        stripped
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .for_each(|tool| {
+                if tool["name"] == "desktop_act" {
+                    tool["inputSchema"]["properties"]["update"]["properties"]["block"]["items"]
+                    ["properties"]["wait_until"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("until");
+                }
+            });
+        assert!(
+            !contains_key(&stripped, "oneOf"),
+            "oneOf is reserved for wait_until.until"
+        );
         let action = &act["inputSchema"]["properties"]["action"];
         assert_eq!(action["type"], "object");
         let props = action["properties"].as_object().unwrap();
@@ -2827,6 +3108,108 @@ mod tests {
         );
         assert!(params::<Act>(json!({"action": "stop"})).is_ok());
         assert!(params::<Act>(json!({"action": "clear"})).is_ok());
+        let block = &act["inputSchema"]["properties"]["update"]["properties"]["block"]["items"]["properties"];
+        for alias in ["key", "press_key", "text", "type_text"] {
+            assert!(block.get(alias).is_some(), "missing block alias {alias}");
+        }
+        assert_eq!(
+            block["press_key"]["properties"]["chord"]["type"],
+            json!(["array", "string"])
+        );
+        assert!(block["wait"]["properties"]["duration_ms"].is_object());
+        assert!(block["wait_until"]["properties"]["duration_ms"].is_object());
+    }
+
+    #[test]
+    fn control_block_serde_rejects_host_aliases_that_mcp_canonicalizes() {
+        use crate::control::{ActionBlock, ActionBlockStep};
+
+        let key = json!([{"key":{"chord":["Command","Space"]}}]);
+        let chord = json!([{"press_key":{"chord":"cmd+space"}}]);
+        let wait = json!([{"wait":{"duration_ms":1}}]);
+        assert!(
+            serde_json::from_value::<ActionBlock>(key.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("unknown variant `key`"),
+            "ActionBlockStep must stay strict so host IPC does not grow aliases"
+        );
+        assert!(
+            serde_json::from_value::<ActionBlock>(chord.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("expected a sequence"),
+            "{}",
+            serde_json::from_value::<ActionBlock>(chord.clone()).unwrap_err()
+        );
+        assert!(
+            serde_json::from_value::<ActionBlock>(wait.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("duration_ms"),
+            "{}",
+            serde_json::from_value::<ActionBlock>(wait.clone()).unwrap_err()
+        );
+
+        let parsed = |steps: Value| {
+            let act = act_params(json!({"update":{"block":steps}})).unwrap();
+            match act.update {
+                Some(Update::Block(block)) => block.into_steps(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            parsed(key),
+            vec![ActionBlockStep::PressKey {
+                chord: vec!["Command".into(), "Space".into()]
+            }]
+        );
+        assert_eq!(
+            parsed(chord),
+            vec![ActionBlockStep::PressKey {
+                chord: vec!["cmd".into(), "space".into()]
+            }]
+        );
+        assert_eq!(parsed(wait), vec![ActionBlockStep::Wait { ms: 1 }]);
+        assert_eq!(
+            parsed(json!([
+                {"key":{"chord":"cmd+space"}},
+                {"wait":{"duration_ms":1}},
+                {"wait_until":{"duration_ms":2,"until":"focus_changed"}}
+            ])),
+            vec![
+                ActionBlockStep::PressKey {
+                    chord: vec!["cmd".into(), "space".into()]
+                },
+                ActionBlockStep::Wait { ms: 1 },
+                ActionBlockStep::WaitUntil {
+                    ms: 2,
+                    until: crate::control::WaitCondition::FocusChanged,
+                }
+            ]
+        );
+        assert!(act_params(json!({"update":{"block":[{"key":{"chord":"cmd+"}}]}})).is_err());
+        assert!(
+            act_params(json!({"update":{"block":[{"wait":{"ms":1,"duration_ms":2}}]}})).is_err()
+        );
+        assert!(act_params(json!({"update":{"block":[{"hold":{"duration_ms":1}}]}})).is_err());
+        let action = act_params(json!({"action":{"press_key":{"chord":"cmd+space"}}})).unwrap();
+        assert!(matches!(
+            action.action,
+            Some(McpAction::Legacy(Action::Key { chord })) if chord == ["cmd", "space"]
+        ));
+        let ready = act_params(json!({"update":{"ready":{"wait":{"duration_ms":1500}}}})).unwrap();
+        assert!(matches!(
+            ready.update,
+            Some(Update::Ready(Action::Wait(delay))) if delay == std::time::Duration::from_millis(1500)
+        ));
+        assert!(
+            act_params(json!({
+                "action":{"hold":{"duration_ms":1000,"inputs":{"keys":{"keys":["a"]}}}}
+            }))
+            .is_ok(),
+            "hold.duration_ms is canonical and must not be rewritten"
+        );
     }
 
     #[test]

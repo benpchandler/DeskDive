@@ -101,7 +101,7 @@ DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registratio
 | Tool | Purpose |
 | --- | --- |
 | `desktop_observe` | Capture a clean HUD-excluded observation (`monitor_id`, `roi`, `max_size`, or semantic-only `include_image = false` where supported; image selectors are rejected when `include_image = false`). |
-| `desktop_act` | Submit one action or update bound to the observed envelope (`post_action` defaults to `automatic`; `client_managed` skips optional verification for moves, clicks, and scrolls while keeping policy, review, and progress guards; `return_observation` returns a fresh post-action frame when uncropped). |
+| `desktop_act` | Submit one action or update bound to the observed envelope (`post_action` defaults to `automatic`; `client_managed` skips optional verification for moves, clicks, and scrolls while keeping policy, review, and progress guards; `return_observation` returns a fresh post-action frame when uncropped). `update.block` and `action` share the same operations: `key`/`press_key`, string `cmd+space` chords, and `duration_ms`/`ms` waits are accepted at the MCP boundary and canonicalized before control. |
 | `overlay_annotate` | Draw click-through Guide-mode highlights (`circle`, `box`, `arrow`, `label`, `normalized_rect`) that retain source bounds across repaints and monitor switches, support hover-to-clear when configured, and clear with an empty list. |
 | `session_status` | Read current state (`Active`, `Paused`, `Reviewing`, etc.), capabilities, Hold state, and revision counters. |
 | `session_resume` | Resume a paused or stopped session explicitly. |
