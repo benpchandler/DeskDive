@@ -11,9 +11,11 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::AppConfig,
-    control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
+    control::{ControlConfig, ControlHandle, ExecutionMode, GrantOwner, SessionState},
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
-    desktop::{FakeDesktop, InputKind, MonitorInfo, ObservationViewport, Primitive, Rect},
+    desktop::{
+        FakeDesktop, InputKind, MonitorInfo, MouseButton, ObservationViewport, Primitive, Rect,
+    },
     host::{Host, HostCapabilities, IpcHost, LocalHost},
     mcp::{Dispatcher, serve_rw, serve_rw_attached, serve_rw_over_ipc},
     overlay::{FakeOverlay, NoopOverlay, PillState},
@@ -1646,6 +1648,98 @@ fn assert_blocked(response: &Value, state: &str) {
     assert_eq!(error["code"], -32001);
     assert_eq!(error["data"]["state"], state);
     assert_eq!(error["message"], ERR_MCP_BLOCKED.replace("{}", state));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_act_waits_out_ready_physical_idle_instead_of_reporting_paused() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(ControlConfig {
+            auto_resume_on_user_idle: Some(Duration::from_millis(1800)),
+            ..config()
+        })
+        .await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host).with_hud_session(true);
+    dispatcher
+        .dispatch(call(1, "desktop_observe", json!({})))
+        .await
+        .unwrap();
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    tokio::task::yield_now().await;
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(
+        status
+            .physical_idle_remaining_ms
+            .is_some_and(|ms| (1..=1800).contains(&ms)),
+        "{status:?}"
+    );
+
+    let act = dispatcher.dispatch(call(2, "desktop_act", json!({"action": {"text": "hello"}})));
+    tokio::pin!(act);
+    for _ in 0..8 {
+        tokio::select! {
+            biased;
+            result = &mut act => panic!("desktop_act returned before the idle window elapsed: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    tokio::time::advance(Duration::from_millis(1900)).await;
+    let reply = act.await.unwrap();
+    let data = &reply["result"]["structuredContent"];
+    assert_ne!(
+        reply.get("error").and_then(|e| e.get("code")),
+        Some(&json!(-32001))
+    );
+    assert_eq!(data["status"], "executed");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn mcp_act_after_pause_does_not_reuse_a_cleared_observation() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let observed = exchange(&control, &[call(1, "desktop_observe", json!({}))]).await;
+    let meta: Value = serde_json::from_str(
+        observed[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let header = meta["envelope"].clone();
+    assert_eq!(header["observation_id"], 1);
+    control.pause().await.unwrap();
+    control.resume().await.unwrap();
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                2,
+                "desktop_act",
+                json!({"envelope": header, "action": {"text": "old"}}),
+            ),
+            call(3, "desktop_act", json!({"action": {"text": "fresh"}})),
+        ],
+    )
+    .await;
+    assert_eq!(replies[0]["result"]["structuredContent"]["status"], "nack");
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["reason"],
+        "Stale session or generation"
+    );
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert_eq!(
+        *io.applied.lock().unwrap(),
+        [(2, Primitive::Text("fresh".into()))]
+    );
 }
 
 #[tokio::test]

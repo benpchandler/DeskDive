@@ -318,6 +318,7 @@ impl Owner {
                 grant_owner: None,
                 pause_cause: None,
                 error_pause: false,
+                physical_idle_remaining_ms: None,
             },
             token: CancellationToken::new(),
             job: None,

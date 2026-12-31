@@ -96,8 +96,13 @@ pub(in crate::desktop) fn root(
 
 pub(in crate::desktop) fn page_root(
     screens: &[Screen],
-) -> Result<(WindowIdentity, impl crate::desktop::semantic::page::PageElement + '_), ProtectedEntryReason>
-{
+) -> Result<
+    (
+        WindowIdentity,
+        impl crate::desktop::semantic::page::PageElement + '_,
+    ),
+    ProtectedEntryReason,
+> {
     check_trust()?;
     let _pool = objc::Pool::new();
     let (_, focus) = OwnedCF::system()?.foreground_for_snapshot()?;
@@ -170,6 +175,32 @@ impl crate::desktop::semantic::page::PageElement for Node<'_> {
 
     fn children(&self, limit: usize, can_continue: impl FnMut() -> bool) -> Vec<Self> {
         Element::children(self, limit, can_continue).unwrap_or_default()
+    }
+
+    fn expanded(&self) -> Option<bool> {
+        self.element
+            .bool_value(c"AXExpanded")
+            .ok()
+            .flatten()
+            .or_else(|| self.element.bool_value(c"AXDisclosed").ok().flatten())
+            .or_else(|| {
+                let role = self.role()?;
+                if !matches!(
+                    role.as_str(),
+                    "AXDisclosureTriangle" | "AXOutlineRow" | "AXDisclosureGroup"
+                ) {
+                    return None;
+                }
+                self.element
+                    .int_value(c"AXValue")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| match v {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    })
+            })
     }
 }
 

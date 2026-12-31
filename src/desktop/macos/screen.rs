@@ -181,14 +181,18 @@ unsafe extern "C" {
     fn dd_stream_stop();
 }
 
-static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+static RESIDENT_HUD_CANVAS: Mutex<Option<(u32, [u32; 3])>> = Mutex::new(None);
 
 pub(crate) fn set_resident_hud_canvas(pid: u32, canvas_window_id: u32) {
+    set_resident_hud_windows(pid, [canvas_window_id, 0, 0]);
+}
+
+pub(crate) fn set_resident_hud_windows(pid: u32, window_ids: [u32; 3]) {
     if pid != 0
-        && canvas_window_id != 0
+        && window_ids.iter().any(|&id| id != 0)
         && let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock()
     {
-        *slot = Some((pid, canvas_window_id));
+        *slot = Some((pid, window_ids));
     }
 }
 
@@ -196,6 +200,10 @@ pub(crate) fn clear_resident_hud_canvas() {
     if let Ok(mut slot) = RESIDENT_HUD_CANVAS.lock() {
         *slot = None;
     }
+}
+
+fn resident_hud_windows() -> Option<(u32, [u32; 3])> {
+    RESIDENT_HUD_CANVAS.lock().ok().and_then(|slot| *slot)
 }
 
 pub(crate) fn current_hud_window_ids() -> [u32; 3] {
@@ -212,20 +220,11 @@ pub(crate) fn stop_resident_stream() {
 fn is_resident_hud_canvas(pid: i32, id: u32) -> bool {
     pid > 0
         && id != 0
-        && RESIDENT_HUD_CANVAS
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
-            .is_some_and(|(rpid, rid)| rpid == pid as u32 && rid == id)
+        && resident_hud_windows().is_some_and(|(rpid, ids)| rpid == pid as u32 && ids.contains(&id))
 }
 
 fn is_resident_hud_pid(pid: i32) -> bool {
-    pid > 0
-        && RESIDENT_HUD_CANVAS
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
-            .is_some_and(|(rpid, _)| rpid == pid as u32)
+    pid > 0 && resident_hud_windows().is_some_and(|(rpid, _)| rpid == pid as u32)
 }
 
 use super::filter::{FilterCacheState, active_ids};
@@ -327,7 +326,9 @@ fn screencapture_cli_fallback(
         .enumerate()
         .find(|(_, s)| s.pixels == bounds)
         .ok_or_else(|| {
-            DesktopError::Backend("ScreenCaptureKit timeout fallback only supports single display".into())
+            DesktopError::Backend(
+                "ScreenCaptureKit timeout fallback only supports single display".into(),
+            )
         })?;
     let display_idx = single.0 + 1; // screencapture -D is 1-based
     let tmp = std::env::temp_dir().join(format!(
@@ -389,7 +390,14 @@ fn capture_displays_with_recovery(
     use_stream: bool,
     check_access: impl Fn() -> Result<(), DesktopError>,
 ) -> Result<RgbaImage, DesktopError> {
-    match capture_displays(screens, bounds, target_size, excluded, generation, use_stream) {
+    match capture_displays(
+        screens,
+        bounds,
+        target_size,
+        excluded,
+        generation,
+        use_stream,
+    ) {
         Ok(frame) => Ok(frame),
         Err(err) => {
             check_access()?;
@@ -418,7 +426,16 @@ fn capture_inner(
         HUD.lock().unwrap().snapshot().ok_or_else(|| {
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
-    let (excluded, generation) = before;
+    let (local_ids, generation) = before;
+    // MCP/CLI processes have no local overlay windows. Exclude the resident
+    // hud-session pill/panel/canvas by the IDs last advertised on hud_progress.
+    let excluded = if local_ids == [0; 3] {
+        resident_hud_windows()
+            .map(|(_, ids)| ids)
+            .unwrap_or(local_ids)
+    } else {
+        local_ids
+    };
     // One-shot capture inside MCP/CLI processes avoids competing with hud-session's SCStream.
     let frame = capture_displays_with_recovery(
         screens,
@@ -429,6 +446,15 @@ fn capture_inner(
         false,
         check_access,
     )?;
+    if excluded != [0; 3] && local_ids == [0; 3] {
+        let still = resident_hud_windows().map(|(_, ids)| ids).unwrap_or([0; 3]);
+        if still != [0; 3] && !super::filter::covers_ids(excluded, still) {
+            return Err(DesktopError::Backend(
+                "HUD windows changed during capture".into(),
+            ));
+        }
+        return Ok(frame);
+    }
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
@@ -451,14 +477,10 @@ pub(crate) fn capture_for_hud_session(
     // On cold HUD startup (e.g. creating the active edge-border window concurrently with
     // the first observe), the HUD window set can settle mid-capture. Retry once with the
     // settled exclusion set inside hud-session instead of failing back to the MCP process.
-    for hud_retry in 0..2 {
-        let before = HUD
-            .lock()
-            .unwrap()
-            .snapshot()
-            .ok_or_else(|| {
-                DesktopError::Backend("HUD window IDs unavailable for capture".into())
-            })?;
+    for hud_retry in 0..4 {
+        let before = HUD.lock().unwrap().snapshot().ok_or_else(|| {
+            DesktopError::Backend("HUD window IDs unavailable for capture".into())
+        })?;
         let (excluded, generation) = before;
         let mut warm = false;
         let frame = {
@@ -527,7 +549,8 @@ pub(crate) fn capture_for_hud_session(
         if HUD.lock().unwrap().post_capture_covered(before) {
             return Ok((frame, warm));
         }
-        if hud_retry == 0 {
+        if hud_retry + 1 < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
             continue;
         }
     }
@@ -1182,7 +1205,11 @@ pub(crate) fn find_window_bounds_by_app(app_query: &str) -> Option<(String, Rect
             if pid <= 0 || is_resident_hud_pid(pid) || pid as u32 == std::process::id() {
                 continue;
             }
-            let owner_ptr = msg!(value(window::kCGWindowOwnerName.cast()), c"UTF8String", *const c_char);
+            let owner_ptr = msg!(
+                value(window::kCGWindowOwnerName.cast()),
+                c"UTF8String",
+                *const c_char
+            );
             if owner_ptr.is_null() {
                 continue;
             }
@@ -1322,7 +1349,8 @@ fn ax_focused_app_pid() -> Option<i32> {
         }
         let sys = AxRef(sys);
         let _ = AXUIElementSetMessagingTimeout(sys.0, 0.12);
-        let key = CFStringCreateWithCString(std::ptr::null(), c"AXFocusedApplication".as_ptr(), UTF8);
+        let key =
+            CFStringCreateWithCString(std::ptr::null(), c"AXFocusedApplication".as_ptr(), UTF8);
         if key.is_null() {
             return None;
         }
@@ -1524,7 +1552,10 @@ fn select_live_frontmost_pid(
 pub(super) fn frontmost_app_pid_fallback() -> Option<i32> {
     let _pool = Pool::new();
     let self_pid = std::process::id() as i32;
-    let resident_hud_pid = RESIDENT_HUD_CANVAS.lock().ok().and_then(|s| s.map(|(p, _)| p));
+    let resident_hud_pid = RESIDENT_HUD_CANVAS
+        .lock()
+        .ok()
+        .and_then(|s| s.map(|(p, _)| p));
     let list = window::copy_window_info(
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
         0,
@@ -1622,9 +1653,8 @@ pub(super) fn front_window(
         *cached_elevated_focus.get_or_insert_with(|| ax_focused_elevated_window(top_layer0_pid))
     };
     let mut cached_ax_hit: Option<Option<i32>> = None;
-    let mut ax_hit = |p: CGPoint| -> Option<i32> {
-        *cached_ax_hit.get_or_insert_with(|| ax_hit_pid_at(p))
-    };
+    let mut ax_hit =
+        |p: CGPoint| -> Option<i32> { *cached_ax_hit.get_or_insert_with(|| ax_hit_pid_at(p)) };
     for dict in &list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
@@ -1653,7 +1683,10 @@ pub(super) fn front_window(
                     if let Some(rect) = window_rect(*dict)
                         && rect.contains(&p)
                     {
-                        if own_canvas || resident_canvas || allowlisted_overlay(*dict, screens, pid, id) {
+                        if own_canvas
+                            || resident_canvas
+                            || allowlisted_overlay(*dict, screens, pid, id)
+                        {
                             continue;
                         }
                         // Real AX hit-test tie-breaker: if macOS routes clicks at `p` to a
@@ -2711,8 +2744,14 @@ mod tests {
         assert!(is_resident_hud_canvas(4242, 9001));
         assert!(!is_resident_hud_canvas(4242, 9002));
         assert!(!is_resident_hud_canvas(4243, 9001));
+        set_resident_hud_windows(4242, [9001, 9002, 9003]);
+        assert!(is_resident_hud_canvas(4242, 9001));
+        assert!(is_resident_hud_canvas(4242, 9002));
+        assert!(is_resident_hud_canvas(4242, 9003));
+        assert!(!is_resident_hud_canvas(4242, 9004));
         clear_resident_hud_canvas();
         assert!(!is_resident_hud_canvas(4242, 9001));
+        assert!(!is_resident_hud_canvas(4242, 9002));
     }
 
     #[test]
@@ -2724,25 +2763,34 @@ mod tests {
         // 1. Live frontmost layer-0 window (Mail=51092) wins over background (Antigravity=22924),
         // skipping self, resident HUD, and unfocused overlays.
         let mail_front = vec![
-            (20, 200, 1800.0, 1200.0, false, false), // resident HUD
-            (20, 900, 300.0, 80.0, false, false),    // unfocused notification/overlay
+            (20, 200, 1800.0, 1200.0, false, false),  // resident HUD
+            (20, 900, 300.0, 80.0, false, false),     // unfocused notification/overlay
             (0, 51092, 1660.0, 1884.0, false, false), // Mail (live frontmost)
             (0, 22924, 3402.0, 1800.0, false, false), // Antigravity (behind)
         ];
-        assert_eq!(select_live_frontmost_pid(&mail_front, self_pid, hud_pid), Some(51092));
+        assert_eq!(
+            select_live_frontmost_pid(&mail_front, self_pid, hud_pid),
+            Some(51092)
+        );
 
         // 2. Focused elevated Spotlight launcher (pid=777) above Mail wins over Mail.
         let spotlight_open = vec![
-            (20, 777, 680.0, 68.0, false, true),     // Spotlight focused
+            (20, 777, 680.0, 68.0, false, true),      // Spotlight focused
             (0, 51092, 1660.0, 1884.0, false, false), // Mail behind
         ];
-        assert_eq!(select_live_frontmost_pid(&spotlight_open, self_pid, hud_pid), Some(777));
+        assert_eq!(
+            select_live_frontmost_pid(&spotlight_open, self_pid, hud_pid),
+            Some(777)
+        );
 
         // 3. Elevated security/TCC dialog (is_security=true) is never picked as a launcher.
         let tcc_dialog = vec![
-            (20, 888, 320.0, 220.0, true, true),     // TCC System Events dialog
+            (20, 888, 320.0, 220.0, true, true), // TCC System Events dialog
             (0, 51092, 1660.0, 1884.0, false, false),
         ];
-        assert_eq!(select_live_frontmost_pid(&tcc_dialog, self_pid, hud_pid), Some(51092));
+        assert_eq!(
+            select_live_frontmost_pid(&tcc_dialog, self_pid, hud_pid),
+            Some(51092)
+        );
     }
 }

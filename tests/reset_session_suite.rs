@@ -181,6 +181,71 @@ async fn physical_takeover_yields_and_auto_resumes_after_user_stops() {
     assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
 }
 
+#[tokio::test(start_paused = true)]
+async fn ready_session_reports_physical_idle_remaining_after_local_input() {
+    let io = Arc::new(Harness::default());
+    let handle = io
+        .start_with_config(ControlConfig {
+            auto_resume_on_user_idle: Some(Duration::from_millis(1800)),
+            ..config()
+        })
+        .await;
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+    assert_eq!(
+        handle.status().await.unwrap().physical_idle_remaining_ms,
+        None
+    );
+    io.physical(InputKind::Button {
+        button: deskdive::desktop::MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    tokio::task::yield_now().await;
+    let remaining = handle.status().await.unwrap().physical_idle_remaining_ms;
+    assert!(
+        remaining.is_some_and(|ms| (1..=1800).contains(&ms)),
+        "{remaining:?}"
+    );
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+    tokio::time::advance(Duration::from_millis(1800)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        handle.status().await.unwrap().physical_idle_remaining_ms,
+        None
+    );
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_actuation_is_blocked_while_local_input_idle_window_is_open() {
+    let io = Arc::new(Harness::default());
+    let handle = io
+        .start_with_config(ControlConfig {
+            auto_resume_on_user_idle: Some(Duration::from_millis(1800)),
+            ..config()
+        })
+        .await;
+    io.physical(InputKind::Button {
+        button: deskdive::desktop::MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    tokio::task::yield_now().await;
+    let status = handle.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    let result = handle
+        .submit(envelope(&status), Update::Ready(Action::Text("hi".into())))
+        .await;
+    assert!(
+        matches!(result, Err(ControlError::Blocked(SessionState::Paused))),
+        "{result:?}"
+    );
+    assert_eq!(
+        handle.status().await.unwrap().pause_cause,
+        Some(PauseCause::PhysicalTakeover)
+    );
+}
+
 struct Metered {
     io: Arc<Harness>,
     tokens: AtomicU64,

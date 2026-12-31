@@ -179,6 +179,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             grant_owner: None,
             pause_cause: None,
             error_pause: false,
+            physical_idle_remaining_ms: None,
         },
         grant_owner: None,
         settings: RuntimeSettings {

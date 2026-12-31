@@ -788,6 +788,12 @@ pub struct ControlStatus {
     pub pause_cause: Option<PauseCause>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub error_pause: bool,
+    /// Milliseconds until a physical-idle auto-resume (or until a Ready
+    /// session will accept actuation after recent local input). Standalone MCP
+    /// uses this so `desktop_act` can wait instead of returning -32001 while
+    /// `session_status` still says `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_idle_remaining_ms: Option<u64>,
 }
 
 pub(crate) fn is_false(value: &bool) -> bool {

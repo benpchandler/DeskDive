@@ -23,7 +23,7 @@ const MAX_DOC_VISITS: usize = 2_500;
 const MAX_DOC_DEPTH: usize = 36;
 const MAX_CHILDREN_PER_NODE: usize = 128;
 const MAX_HEADINGS: usize = 64;
-const MAX_LINKS: usize = 80;
+const MAX_LINKS: usize = 160;
 const MAX_CONTROLS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +109,10 @@ pub trait PageElement: Sized {
     fn url(&self) -> Option<String>;
     fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect>;
     fn children(&self, limit: usize, can_continue: impl FnMut() -> bool) -> Vec<Self>;
+    /// `Some(false)` means a collapsed disclosure/outline. Default `None` is not collapsible.
+    fn expanded(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// Read the frontmost browser page or native window as structured text, headings, links, and controls.
@@ -274,7 +278,10 @@ fn find_primary_web_area<E: PageElement>(
                 .unwrap_or(1);
             let has_url = elem.url().is_some_and(|u| !u.trim().is_empty());
             let score = area.saturating_add(if has_url { 1_000_000_000 } else { 0 });
-            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
                 best = Some((score, elem));
             }
             // Don't descend inside AXWebArea looking for another web area; continue sibling scan briefly.
@@ -407,6 +414,13 @@ impl PageAccumulator {
             self.truncated = true;
             return;
         }
+        if self.links.len() >= MAX_LINKS
+            && self.controls.len() >= MAX_CONTROLS
+            && self.headings.len() >= MAX_HEADINGS
+        {
+            self.truncated = true;
+            return;
+        }
         self.visits += 1;
         let Some(role) = elem.role() else {
             return;
@@ -414,6 +428,7 @@ impl PageAccumulator {
         if elem.is_protected(&role) {
             return;
         }
+        let collapsed = elem.expanded() == Some(false);
 
         match role.as_str() {
             "AXHeading" => {
@@ -434,6 +449,8 @@ impl PageAccumulator {
                             level,
                             text: label.clone(),
                         });
+                    } else {
+                        self.truncated = true;
                     }
                     self.push_newline();
                     let hashes = "#".repeat(level as usize);
@@ -479,6 +496,8 @@ impl PageAccumulator {
                                 bounds,
                             });
                         }
+                    } else {
+                        self.truncated = true;
                     }
                 }
                 return;
@@ -491,18 +510,22 @@ impl PageAccumulator {
                     .map(|s| clean_inline(&s))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_default();
-                if !label.is_empty() && self.controls.len() < MAX_CONTROLS {
-                    let key = (role.clone(), label.clone());
-                    if self.seen_controls.insert(key) {
-                        let bounds = self
-                            .include_bounds
-                            .then(|| elem.bounds(can_continue))
-                            .flatten();
-                        self.controls.push(PageControl {
-                            role: role.clone(),
-                            label,
-                            bounds,
-                        });
+                if !label.is_empty() {
+                    if self.controls.len() < MAX_CONTROLS {
+                        let key = (role.clone(), label.clone());
+                        if self.seen_controls.insert(key) {
+                            let bounds = self
+                                .include_bounds
+                                .then(|| elem.bounds(can_continue))
+                                .flatten();
+                            self.controls.push(PageControl {
+                                role: role.clone(),
+                                label,
+                                bounds,
+                            });
+                        }
+                    } else {
+                        self.truncated = true;
                     }
                 }
                 if is_editable_role(r) {
@@ -512,11 +535,19 @@ impl PageAccumulator {
             _ => {}
         }
 
+        if collapsed {
+            self.truncated = true;
+            return;
+        }
+
         let block = is_block_role(&role);
         if block {
             self.push_newline();
         }
         let children = elem.children(MAX_CHILDREN_PER_NODE, can_continue);
+        if children.len() >= MAX_CHILDREN_PER_NODE {
+            self.truncated = true;
+        }
         for child in children {
             if !can_continue() {
                 self.truncated = true;
@@ -544,6 +575,7 @@ mod tests {
         heading_level: Option<u8>,
         url: Option<String>,
         bounds: Option<Rect>,
+        expanded: Option<bool>,
         children: Vec<FakeElement>,
     }
 
@@ -574,6 +606,9 @@ mod tests {
         }
         fn children(&self, limit: usize, _can_continue: impl FnMut() -> bool) -> Vec<Self> {
             self.children.iter().take(limit).cloned().collect()
+        }
+        fn expanded(&self) -> Option<bool> {
+            self.expanded
         }
     }
 
@@ -766,6 +801,76 @@ mod tests {
         );
         assert_eq!(page.source, "ax_web_area");
         assert_eq!(page.url.as_deref(), Some("https://tuile.dev/docs/boards/"));
-        assert!(page.text.contains("Visual boards inside Safari AXTabGroup."));
+        assert!(
+            page.text
+                .contains("Visual boards inside Safari AXTabGroup.")
+        );
+    }
+
+    #[test]
+    fn extra_links_beyond_cap_set_truncated() {
+        let groups: Vec<FakeElement> = (0..12)
+            .map(|g| FakeElement {
+                children: (0..20)
+                    .map(|i| FakeElement {
+                        title: Some(format!("Link {g}-{i}")),
+                        url: Some(format!("https://example.test/{g}/{i}")),
+                        ..elem("AXLink")
+                    })
+                    .collect(),
+                ..elem("AXGroup")
+            })
+            .collect();
+        let page = extract_page(
+            FakeElement {
+                children: groups,
+                ..elem("AXWebArea")
+            },
+            "Safari".into(),
+            "1".into(),
+            PageReadOptions {
+                max_chars: 40_000,
+                include_bounds: false,
+                timeout_ms: 3_000,
+            },
+        );
+        assert_eq!(page.links.len(), MAX_LINKS);
+        assert!(page.truncated, "hitting the link cap must set truncated");
+        assert!(page.text.contains("Link 0-0"));
+        assert!(page.text.contains("Link 8-0"));
+    }
+
+    #[test]
+    fn collapsed_disclosure_sets_truncated_and_skips_hidden_links() {
+        let collapsed = FakeElement {
+            title: Some("More from this site".into()),
+            expanded: Some(false),
+            children: vec![FakeElement {
+                title: Some("Hidden article".into()),
+                url: Some("https://example.test/hidden".into()),
+                ..elem("AXLink")
+            }],
+            ..elem("AXGroup")
+        };
+        let page = extract_page(
+            FakeElement {
+                children: vec![
+                    FakeElement {
+                        title: Some("Visible article".into()),
+                        url: Some("https://example.test/visible".into()),
+                        ..elem("AXLink")
+                    },
+                    collapsed,
+                ],
+                ..elem("AXWebArea")
+            },
+            "Safari".into(),
+            "1".into(),
+            PageReadOptions::default(),
+        );
+        assert!(page.truncated);
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].text, "Visible article");
+        assert!(!page.text.contains("Hidden article"));
     }
 }
